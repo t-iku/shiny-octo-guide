@@ -1,0 +1,9 @@
+preset: solo-drums
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [drums]
+  models:
+    drums: spectral_drum

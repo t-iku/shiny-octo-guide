@@ -1,0 +1,9 @@
+preset: solo-other
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [other]
+  models:
+    other: basic_pitch

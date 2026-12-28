@@ -1,0 +1,262 @@
+models:
+  # --- Separation ---
+  htdemucs_6s:
+    role: separation
+    version: "4.0.1"
+    code_license: MIT
+    weights_license: MIT
+    commercial_safe: true
+    license_notes: "Meta Research official HTDemucs 6-stem model (vocals, drums, bass, piano, guitar, other)."
+    fallback_model_id: htdemucs
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  htdemucs_ft:
+    role: separation
+    version: "4.0.1"
+    code_license: MIT
+    weights_license: MIT
+    commercial_safe: true
+    license_notes: "Meta Research fine-tuned 4-stem HTDemucs model (used as Pass 1 vocal/inst separator in commercial-safe ultra mode)."
+    fallback_model_id: htdemucs_6s
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  htdemucs:
+    role: separation
+    version: "4.0.1"
+    code_license: MIT
+    weights_license: MIT
+    commercial_safe: true
+    license_notes: "Meta Research official HTDemucs 4-stem model (vocals, drums, bass, other)."
+    fallback_model_id: null
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  bs_roformer_6s:
+    role: separation
+    version: "2025-sw"
+    code_license: MIT
+    weights_license: Unspecified (community weights)
+    commercial_safe: false
+    license_notes: "Community-distributed BS-RoFormer-SW 6-stem weights lack explicit commercial redistribution license. Disabled under commercial_safe."
+    fallback_model_id: htdemucs_6s
+    urls: []
+    sha256: null
+    filename: "BS-Roformer-SW.ckpt"
+    phase: 1
+
+  mel_band_roformer:
+    role: separation
+    version: "2024-kim"
+    code_license: MIT
+    weights_license: Unspecified (community weights)
+    commercial_safe: false
+    license_notes: "Community-distributed Mel-Band RoFormer vocal weights lack explicit commercial license. Disabled under commercial_safe."
+    fallback_model_id: htdemucs_ft
+    urls: []
+    sha256: null
+    filename: "vocals_mel_band_roformer.ckpt"
+    phase: 1
+
+  # --- De-Reverb ---
+  none:
+    role: dereverb
+    version: "1.0.0"
+    code_license: MIT
+    weights_license: N/A
+    commercial_safe: true
+    license_notes: "De-reverb bypass (no external model loaded)."
+    fallback_model_id: null
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  uvr_dereverb:
+    role: dereverb
+    version: "1.0.0"
+    code_license: MIT
+    weights_license: Unspecified (community weights)
+    commercial_safe: false
+    license_notes: "UVR De-Reverb weights license is unspecified. Bypassed under commercial_safe."
+    fallback_model_id: none
+    urls: []
+    sha256: null
+    filename: "UVR-DeEcho-DeReverb.pth"
+    phase: 1
+
+  # --- Beat / Downbeat Structure ---
+  beat_this:
+    role: beat
+    version: "b95c8ab"
+    code_license: MIT
+    weights_license: MIT
+    commercial_safe: true
+    license_notes: "Code and checkpoint are MIT licensed; upstream README notes some training audio may be copyrighted, so users requiring zero dataset exposure can select --beat-model librosa."
+    fallback_model_id: librosa
+    urls:
+      - "https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt"
+    sha256: null
+    filename: "beat_this-final0.ckpt"
+    phase: 1
+
+  librosa:
+    role: beat
+    version: "0.10+"
+    code_license: ISC
+    weights_license: N/A (DSP)
+    commercial_safe: true
+    license_notes: "Pure signal-processing beat tracking via librosa.beat; no pretrained neural weights."
+    fallback_model_id: null
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  # --- Piano Transcription ---
+  transkun_v2:
+    role: piano
+    version: "2.0.1"
+    code_license: MIT
+    weights_license: MIT
+    commercial_safe: true
+    license_notes: "Transkun v2 piano transcription (notes, velocity, CC64 sustain pedal). Code and pretrained weights are MIT licensed."
+    fallback_model_id: basic_pitch
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  # --- Polyphonic Transcription (Guitar / Other / Fallback) ---
+  basic_pitch:
+    role: poly
+    version: "0.4.0"
+    code_license: Apache-2.0
+    weights_license: Apache-2.0
+    commercial_safe: true
+    license_notes: "Spotify Basic Pitch ICASSP 2022 ONNX model executed via onnxruntime without TensorFlow."
+    fallback_model_id: null
+    urls:
+      - "https://raw.githubusercontent.com/spotify/basic-pitch/main/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+      - "https://github.com/spotify/basic-pitch/raw/v0.4.0/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+    sha256: "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec"
+    filename: "nmp.onnx"
+    phase: 1
+
+  yourmt3_plus:
+    role: other
+    version: "0.2.0"
+    code_license: GPL-3.0
+    weights_license: GPL-3.0
+    commercial_safe: false
+    license_notes: "Phase 2 optional multi-instrument model (GPL-3.0 copyleft). Excluded under commercial_safe."
+    fallback_model_id: basic_pitch
+    urls: []
+    sha256: null
+    filename: null
+    phase: 2
+
+  # --- Bass Transcription ---
+  basic_pitch_bass:
+    role: bass
+    version: "0.4.0"
+    code_license: Apache-2.0
+    weights_license: Apache-2.0
+    commercial_safe: true
+    license_notes: "30-600 Hz bandpass + Basic Pitch ONNX (E1-G4) + CQT octave-down correction + monophonization."
+    fallback_model_id: basic_pitch
+    urls:
+      - "https://raw.githubusercontent.com/spotify/basic-pitch/main/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+      - "https://github.com/spotify/basic-pitch/raw/v0.4.0/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+    sha256: "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec"
+    filename: "nmp.onnx"
+    phase: 1
+
+  # --- Vocal Transcription ---
+  basic_pitch_vocal:
+    role: vocals
+    version: "0.4.0"
+    code_license: Apache-2.0 / ISC
+    weights_license: Apache-2.0
+    commercial_safe: true
+    license_notes: "Basic Pitch ONNX (C2-C6 monophonic optimization) + librosa.pyin continuous F0 pitch bend extraction."
+    fallback_model_id: basic_pitch
+    urls:
+      - "https://raw.githubusercontent.com/spotify/basic-pitch/main/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+      - "https://github.com/spotify/basic-pitch/raw/v0.4.0/basic_pitch/saved_models/icassp_2022/nmp.onnx"
+    sha256: "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec"
+    filename: "nmp.onnx"
+    phase: 1
+
+  rosvot:
+    role: vocals
+    version: "0.2.0"
+    code_license: MIT
+    weights_license: CC-BY-NC-SA-4.0
+    commercial_safe: false
+    license_notes: "Phase 2 optional singing voice AST model trained on M4Singer (CC-BY-NC-SA-4.0). Non-commercial."
+    fallback_model_id: basic_pitch_vocal
+    urls: []
+    sha256: null
+    filename: null
+    phase: 2
+
+  some:
+    role: vocals
+    version: "0.2.0"
+    code_license: MIT
+    weights_license: CC-BY-NC-SA-4.0
+    commercial_safe: false
+    license_notes: "Phase 2 optional singing MIDI extractor (CC-BY-NC-SA-4.0). Non-commercial."
+    fallback_model_id: basic_pitch_vocal
+    urls: []
+    sha256: null
+    filename: null
+    phase: 2
+
+  # --- Drum Transcription ---
+  spectral_drum:
+    role: drums
+    version: "1.0.0"
+    code_license: MIT
+    weights_license: N/A (DSP)
+    commercial_safe: true
+    license_notes: "In-house 3-band independent onset detector & spectral/decay drum classifier (Kick/Snare/Toms/HH/Crash/Ride + choke)."
+    fallback_model_id: simple_drum_3band
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  simple_drum_3band:
+    role: drums
+    version: "1.0.0"
+    code_license: MIT
+    weights_license: N/A (DSP)
+    commercial_safe: true
+    license_notes: "Lightweight 3-band Kick/Snare/Closed-HH fallback onset detector."
+    fallback_model_id: null
+    urls: []
+    sha256: null
+    filename: null
+    phase: 1
+
+  larsnet_onset:
+    role: drums
+    version: "0.2.0"
+    code_license: MIT
+    weights_license: CC-BY-NC-4.0
+    commercial_safe: false
+    license_notes: "Phase 2 optional LarsNet 5-stem drum separator (CC-BY-NC-4.0). Non-commercial."
+    fallback_model_id: spectral_drum
+    urls: []
+    sha256: null
+    filename: null
+    phase: 2

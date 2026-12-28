@@ -1,0 +1,10 @@
+preset: solo-vocal
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [vocals]
+  models:
+    vocals: basic_pitch_vocal
+  vocal_pitch_bend: true

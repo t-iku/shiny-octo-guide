@@ -1,0 +1,10 @@
+preset: solo-guitar
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [guitar]
+  models:
+    guitar: basic_pitch
+  guitar_pitch_bend: true

@@ -1,0 +1,9 @@
+preset: solo-piano
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [piano]
+  models:
+    piano: transkun_v2

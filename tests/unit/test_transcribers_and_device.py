@@ -1,0 +1,236 @@
+"""Unit tests boosting coverage across ONNX Basic Pitch, separator fallbacks, factory, device."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from music2midi.config import PipelineConfig, SeparationConfig, TranscriptionConfig
+from music2midi.registry import ModelRegistry
+from music2midi.stages.separate import (
+    AudioSeparatorAdapter,
+    SpectralFallbackSeparator,
+    separate_audio,
+)
+from music2midi.stages.transcribe import (
+    BasicPitchPolyTranscriber,
+    BassTranscriber,
+    SimpleThreeBandDrumTranscriber,
+    SpectralDrumTranscriber,
+    TranskunPianoTranscriber,
+    VocalTranscriber,
+    build_transcribers,
+)
+from music2midi.stages.transcribe._basic_pitch_onnx import (
+    ANNOTATIONS_N_SEMITONES,
+    AUDIO_N_SAMPLES,
+    N_FREQ_BINS_CONTOURS,
+    BasicPitchOnnxRunner,
+    _decode_polyphonic_notes,
+    _get_inferred_onsets,
+    _model_frames_to_time,
+    _unwrap_output,
+    resolve_basic_pitch_onnx_path,
+)
+from music2midi.utils.audio import (
+    bandpass_filter,
+    db_to_linear,
+    linear_to_db,
+    lowpass_filter,
+    resample_audio,
+)
+from music2midi.utils.device import (
+    get_memory_profile,
+    get_onnx_providers,
+    get_vram_gb,
+    gpu_stage_scope,
+    resolve_device,
+)
+
+
+class _FakeOrtInput:
+    name = "serving_default_input_2:0"
+
+
+class _FakeOrtOutput:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeOrtSession:
+    def get_inputs(self) -> list[_FakeOrtInput]:
+        return [_FakeOrtInput()]
+
+    def get_outputs(self) -> list[_FakeOrtOutput]:
+        return [
+            _FakeOrtOutput("StatefulPartitionedCall:0"),
+            _FakeOrtOutput("StatefulPartitionedCall:1"),
+            _FakeOrtOutput("StatefulPartitionedCall:2"),
+        ]
+
+    def run(
+        self,
+        output_names: list[str],
+        feeds: dict[str, np.ndarray],
+    ) -> list[np.ndarray]:
+        x = feeds["serving_default_input_2:0"]
+        assert x.shape == (1, AUDIO_N_SAMPLES, 1)
+        n_frames = 172
+        note_o = np.zeros((1, n_frames, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+        onset_o = np.zeros((1, n_frames, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+        contour_o = np.zeros((1, n_frames, N_FREQ_BINS_CONTOURS), dtype=np.float32)
+        # Inject one clear A4 (midi 69 -> note bin 48, contour bin 144)
+        note_o[0, 30:90, 48] = 0.85
+        onset_o[0, 30, 48] = 0.90
+        contour_o[0, 30:90, 144] = 0.90
+        return [note_o, onset_o, contour_o]
+
+
+def test_basic_pitch_onnx_runner_and_decoding(tmp_path: Path) -> None:
+    model_file = tmp_path / "basic_pitch" / "nmp.onnx"
+    model_file.parent.mkdir(parents=True)
+    model_file.write_bytes(b"fake")
+    assert resolve_basic_pitch_onnx_path(model_dir=tmp_path) == model_file
+
+    times = _model_frames_to_time(100)
+    assert times.shape == (100,) and np.all(np.diff(times) >= 0.0)
+
+    unwrapped = _unwrap_output(np.ones((2, 172, 88), dtype=np.float32), 44100, 30, 40000)
+    assert unwrapped.shape[1] == 88
+
+    onsets = np.zeros((50, 88), dtype=np.float32)
+    frames = np.zeros((50, 88), dtype=np.float32)
+    onsets[10, 40] = 0.9
+    frames[10:35, 40] = 0.8
+    # Trigger melodia continuation note at bin 50 without onset peak
+    frames[20:40, 50] = 0.7
+    contours = np.zeros((50, N_FREQ_BINS_CONTOURS), dtype=np.float32)
+    contours[10:40, 120] = 0.8
+    contours[20:40, 150] = 0.8
+
+    inferred = _get_inferred_onsets(onsets, frames)
+    assert inferred.shape == onsets.shape
+    decoded = _decode_polyphonic_notes(
+        frames,
+        onsets,
+        contours,
+        onset_thresh=0.5,
+        frame_thresh=0.3,
+        min_note_len_frames=5,
+        min_midi=21,
+        max_midi=108,
+        include_pitch_bends=True,
+    )
+    assert len(decoded) >= 2
+
+    fake_ort = SimpleNamespace(
+        InferenceSession=lambda path, providers: _FakeOrtSession(),
+        get_available_providers=lambda: ["CPUExecutionProvider"],
+    )
+    with patch("importlib.import_module", return_value=fake_ort):
+        runner = BasicPitchOnnxRunner(model_path=model_file, device="cpu")
+        sr = 22050
+        audio = np.zeros(sr * 2, dtype=np.float32)
+        notes = runner.transcribe_notes(audio, sr, "guitar", include_pitch_bends=True)
+        assert any(n.pitch == 69 for n in notes)
+        runner.close()
+
+    # Exercise Poly, Bass, Vocal transcribers with injected runner
+    class _StubRunner(BasicPitchOnnxRunner):
+        def predict_activations(self, mono_22k: np.ndarray) -> dict[str, np.ndarray]:
+            n_f = 172
+            note_o = np.zeros((n_f, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+            onset_o = np.zeros((n_f, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+            contour_o = np.zeros((n_f, N_FREQ_BINS_CONTOURS), dtype=np.float32)
+            # A4 (midi 69, bin 48) for guitar/vocal & E2 (midi 40, bin 19) for bass
+            note_o[20:80, 48] = 0.85
+            onset_o[20, 48] = 0.9
+            contour_o[20:80, 144] = 0.9
+            note_o[20:80, 19] = 0.85
+            onset_o[20, 19] = 0.9
+            contour_o[20:80, 57] = 0.9
+            return {"note": note_o, "onset": onset_o, "contour": contour_o}
+
+    stub = _StubRunner()
+    sr = 22050
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    assert BasicPitchPolyTranscriber(runner=stub).transcribe_chunk(tone, sr, "guitar").notes
+    assert BassTranscriber(runner=stub).transcribe_chunk(tone, sr, "bass").notes
+    v_out = VocalTranscriber(runner=stub).transcribe_chunk(tone, sr, "vocals")
+    assert v_out.notes and v_out.vocal_f0 is not None
+
+
+def test_build_transcribers_all_roles() -> None:
+    cfg = TranscriptionConfig()
+    p, pf = build_transcribers("piano", "transkun_v2", cfg)
+    assert isinstance(p, TranskunPianoTranscriber) and isinstance(pf, BasicPitchPolyTranscriber)
+    p2, _ = build_transcribers("piano", "basic_pitch", cfg)
+    assert isinstance(p2, BasicPitchPolyTranscriber)
+    v, vf = build_transcribers("vocals", "basic_pitch_vocal", cfg)
+    assert isinstance(v, VocalTranscriber) and isinstance(vf, BasicPitchPolyTranscriber)
+    d, df = build_transcribers("drums", "spectral_drum", cfg)
+    assert isinstance(d, SpectralDrumTranscriber) and isinstance(df, SimpleThreeBandDrumTranscriber)
+    d2, _ = build_transcribers("drums", "simple_drum_3band", cfg)
+    assert isinstance(d2, SimpleThreeBandDrumTranscriber)
+    b, bf = build_transcribers("bass", "basic_pitch_bass", cfg)
+    assert isinstance(b, BassTranscriber) and isinstance(bf, BasicPitchPolyTranscriber)
+    g, _ = build_transcribers("guitar", "basic_pitch", cfg)
+    assert isinstance(g, BasicPitchPolyTranscriber)
+    o, _ = build_transcribers("other", "basic_pitch", cfg)
+    assert isinstance(o, BasicPitchPolyTranscriber)
+
+
+def test_spectral_separator_and_solo_bypass() -> None:
+    sr = 22050
+    t = np.arange(sr, dtype=np.float32) / sr
+    tone = 0.3 * np.sin(2.0 * np.pi * 440.0 * t)
+    stereo = np.stack([tone, tone], axis=1)
+
+    dsp_sep = SpectralFallbackSeparator()
+    stems = dsp_sep.separate(stereo, sr, "htdemucs_6s", "cpu")
+    assert set(stems.keys()) == {"vocals", "drums", "bass", "piano", "guitar", "other"}
+    assert all(arr.shape == stereo.shape for arr in stems.values())
+
+    # Full separate_audio with solo bypass
+    solo_cfg = PipelineConfig.from_preset("solo-piano")
+    plan = ModelRegistry.from_default().resolve_plan(solo_cfg)
+    solo_res = separate_audio(stereo, sr, solo_cfg.separation, ["piano"], plan)
+    assert solo_res.stems["piano"].active is True
+
+    # Full separate_audio with missing demucs triggers DSP fallback gracefully
+    bal_cfg = PipelineConfig.from_preset("balanced")
+    bal_plan = ModelRegistry.from_default().resolve_plan(bal_cfg)
+    bal_res = separate_audio(
+        stereo,
+        sr,
+        SeparationConfig(enabled=True, stem_model="htdemucs_6s"),
+        ["vocals", "piano", "bass", "drums", "guitar", "other"],
+        bal_plan,
+    )
+    assert any("fallback" in w.lower() for w in bal_res.warnings)
+    assert AudioSeparatorAdapter._filename_for_model("bs_roformer_6s") == "BS-Roformer-SW.ckpt"
+    assert AudioSeparatorAdapter._filename_for_model("uvr_dereverb") == "UVR-DeEcho-DeReverb.pth"
+
+
+def test_device_and_audio_filter_helpers() -> None:
+    assert resolve_device("cpu") == "cpu"
+    assert resolve_device("auto") == "cpu"
+    assert resolve_device("cuda") == "cpu"
+    assert resolve_device("mps") == "cpu"
+    assert get_vram_gb("cpu") is None
+    assert get_memory_profile("cpu").device == "cpu"
+    assert "CPUExecutionProvider" in get_onnx_providers("cpu")
+    with gpu_stage_scope("cpu"):
+        pass
+
+    assert linear_to_db(0.0) == -120.0
+    assert abs(db_to_linear(0.0) - 1.0) < 1e-6
+    sr = 22050
+    sig = np.random.default_rng(0).normal(0.0, 0.2, sr).astype(np.float32)
+    assert bandpass_filter(sig, sr, 100.0, 1000.0).shape == sig.shape
+    assert lowpass_filter(sig, sr, 500.0).shape == sig.shape
+    assert resample_audio(sig, sr, 16000).shape[0] > 0

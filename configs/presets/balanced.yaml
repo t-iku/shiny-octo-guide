@@ -1,0 +1,67 @@
+preset: balanced
+device: auto
+license_policy: commercial_safe
+
+preprocessing:
+  target_sr: 44100
+  normalize_lufs: -14.0
+  true_peak_limit_db: -1.0
+  tuning_correction: auto_shift
+  tuning_threshold_cents: 15.0
+
+structure:
+  beat_model: beat_this
+  tempo_mode: piecewise
+  tempo_change_threshold_bpm: 1.5
+
+separation:
+  enabled: true
+  cascade_vocal_first: false
+  vocal_first_model: htdemucs_ft
+  stem_model: htdemucs_6s
+  drum_sub_separation: false
+  de_reverb_stems: []
+  min_stem_rms_db: -45.0
+  min_voiced_ratio: 0.01
+
+transcription:
+  tracks: [vocals, piano, bass, drums, guitar, other]
+  models:
+    piano: transkun_v2
+    vocals: basic_pitch_vocal
+    drums: spectral_drum
+    bass: basic_pitch_bass
+    guitar: basic_pitch
+    other: basic_pitch
+  vocal_pitch_bend: true
+  guitar_pitch_bend: true
+
+postprocessing:
+  quantize_strength: 0.5
+  quantize_grid: auto
+  quantize_max_window_ratio: 0.40
+  harmonic_suppression: true
+  recalibrate_velocity_from_audio: true
+  scale_snap: none
+  poly_bend_policy: monophonic_only
+  min_note_duration_ms:
+    piano: 35
+    vocals: 60
+    bass: 50
+    guitar: 40
+    other: 40
+
+output:
+  ppq: 480
+  split_tracks: false
+  render_audit_wav: false
+  audit_mix_mode: stereo_split
+  soundfont_path: null
+  export_pianoroll_json: true
+  export_pianoroll_png: false
+
+cache:
+  enabled: true
+  stem_cache_format: flac
+  keep_preprocessed_wav: false
+  max_cache_size_gb: 10.0

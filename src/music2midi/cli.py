@@ -1,0 +1,501 @@
+"""Typer + Rich CLI entrypoint for music2midi."""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+from pathlib import Path
+from typing import Annotated, Any
+
+import typer
+from rich.console import Console
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
+
+from music2midi.cache import JobCacheStore
+from music2midi.config import PipelineConfig, PostProcessConfig
+from music2midi.exceptions import Music2MidiError
+from music2midi.registry import ModelRegistry, get_default_model_dir
+from music2midi.schemas.events import ProgressEvent
+from music2midi.schemas.ir import LicensePolicy, TempoMode
+from music2midi.service import TranscriptionService
+from music2midi.stages.export import resolve_soundfont_path
+from music2midi.utils.audio import SUPPORTED_EXTENSIONS
+from music2midi.utils.device import get_onnx_providers, get_vram_gb, resolve_device
+
+app = typer.Typer(
+    name="music2midi",
+    help="High-accuracy multi-track Audio-to-MIDI converter.",
+    no_args_is_help=True,
+)
+models_app = typer.Typer(help="Inspect and download models from the license registry.")
+cache_app = typer.Typer(help="Manage cached IR jobs and disk usage.")
+app.add_typer(models_app, name="models")
+app.add_typer(cache_app, name="cache")
+
+console = Console()
+
+
+def _parse_tracks(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    items = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    return items or None
+
+
+def _build_overrides(
+    *,
+    quantize: float | None,
+    tempo_mode: TempoMode | None,
+    beat_model: str | None,
+    tracks: str | None,
+    render_audit: bool,
+    split_tracks: bool,
+    pianoroll_png: bool,
+    cache_dir: Path | None,
+    device: str | None,
+) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    if device is not None:
+        overrides["device"] = device
+    if quantize is not None:
+        overrides.setdefault("postprocessing", {})["quantize_strength"] = quantize
+    if tempo_mode is not None:
+        overrides.setdefault("structure", {})["tempo_mode"] = tempo_mode
+    if beat_model is not None:
+        overrides.setdefault("structure", {})["beat_model"] = beat_model
+    parsed_tracks = _parse_tracks(tracks)
+    if parsed_tracks is not None:
+        overrides.setdefault("transcription", {})["tracks"] = parsed_tracks
+    if render_audit:
+        overrides.setdefault("output", {})["render_audit_wav"] = True
+    if split_tracks:
+        overrides.setdefault("output", {})["split_tracks"] = True
+    if pianoroll_png:
+        overrides.setdefault("output", {})["export_pianoroll_png"] = True
+    if cache_dir is not None:
+        overrides.setdefault("cache", {})["cache_dir"] = str(cache_dir)
+    return overrides
+
+
+def _print_result_summary(result: Any) -> None:
+    rep = result.report
+    table = Table(title=f"Transcription Summary ({result.job_id})")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="green")
+    table.add_row("MIDI Output", str(result.artifacts.midi_path))
+    table.add_row("Preset / Policy", f"{rep.preset} / {rep.license_policy}")
+    table.add_row(
+        "Duration / Tempo / Key",
+        f"{rep.duration_sec:.2f}s / {rep.median_bpm:.1f} BPM / {rep.estimated_key}",
+    )
+    table.add_row("Tuning Offset", f"{rep.tuning_offset_cents:+.1f} cents")
+    notes_str = ", ".join(f"{k}:{v}" for k, v in rep.track_note_counts.items()) or "(none)"
+    table.add_row("Track Notes", notes_str)
+    if result.artifacts.audit_wav_path:
+        table.add_row("Audit WAV", str(result.artifacts.audit_wav_path))
+    if result.artifacts.ab_mix_wav_path:
+        table.add_row("A/B Mix WAV", str(result.artifacts.ab_mix_wav_path))
+    console.print(table)
+
+    lic_table = Table(title="Models License Audit")
+    lic_table.add_column("Role")
+    lic_table.add_column("Model")
+    lic_table.add_column("Code / Weights")
+    lic_table.add_column("Safe")
+    lic_table.add_column("Notes")
+    for entry in rep.models_audit:
+        safe_txt = "[green]yes[/green]" if entry.commercial_safe else "[yellow]no[/yellow]"
+        note_txt = entry.fallback_reason or ""
+        lic_table.add_row(
+            entry.role,
+            entry.resolved_model_id,
+            f"{entry.code_license} / {entry.weights_license}",
+            safe_txt,
+            note_txt,
+        )
+    console.print(lic_table)
+
+    for w in rep.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {w}")
+
+
+@app.command()
+def transcribe(
+    audio: Annotated[Path, typer.Argument(help="Input audio file (WAV/FLAC/MP3/M4A/OGG/AAC).")],
+    output: Annotated[Path, typer.Option("-o", "--output", help="Output MIDI file path.")],
+    preset: Annotated[str, typer.Option("--preset", help="Preset name.")] = "balanced",
+    license_policy: Annotated[
+        LicensePolicy,
+        typer.Option("--license-policy", help="commercial_safe | strict_commercial | all"),
+    ] = "commercial_safe",
+    config_file: Annotated[
+        Path | None,
+        typer.Option("--config", help="Optional YAML config file."),
+    ] = None,
+    quantize: Annotated[
+        float | None,
+        typer.Option("--quantize", min=0.0, max=1.0, help="Quantize strength (0.0-1.0)."),
+    ] = None,
+    tempo_mode: Annotated[
+        TempoMode | None,
+        typer.Option("--tempo-mode", help="constant | piecewise | expressive"),
+    ] = None,
+    beat_model: Annotated[
+        str | None,
+        typer.Option("--beat-model", help="beat_this | librosa"),
+    ] = None,
+    tracks: Annotated[
+        str | None,
+        typer.Option("--tracks", help="Comma-separated track list."),
+    ] = None,
+    render_audit: Annotated[
+        bool,
+        typer.Option("--render-audit", help="Render FluidSynth audit and A/B WAV."),
+    ] = False,
+    split_tracks: Annotated[
+        bool,
+        typer.Option("--split-tracks", help="Also emit per-track MIDI files."),
+    ] = False,
+    pianoroll_png: Annotated[
+        bool,
+        typer.Option("--pianoroll-png", help="Also render piano-roll PNG image."),
+    ] = False,
+    device: Annotated[str | None, typer.Option("--device", help="auto|cuda|mps|cpu")] = None,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """Convert an audio file to a synchronized multi-track MIDI file."""
+    overrides = _build_overrides(
+        quantize=quantize,
+        tempo_mode=tempo_mode,
+        beat_model=beat_model,
+        tracks=tracks,
+        render_audit=render_audit,
+        split_tracks=split_tracks,
+        pianoroll_png=pianoroll_png,
+        cache_dir=cache_dir,
+        device=device,
+    )
+    try:
+        cfg = (
+            PipelineConfig.from_yaml(config_file, overrides=overrides)
+            if config_file is not None
+            else PipelineConfig.from_preset(
+                preset=preset,
+                license_policy=license_policy,
+                overrides=overrides,
+            )
+        )
+        svc = TranscriptionService(cache_dir=cache_dir)
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.percentage:>3.0f}%"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Starting...", total=100.0)
+
+            def _cb(ev: ProgressEvent) -> None:
+                progress.update(
+                    task,
+                    completed=ev.progress * 100.0,
+                    description=f"[{ev.stage}] {ev.message}",
+                )
+
+            result = svc.transcribe(audio, output, config=cfg, on_progress=_cb)
+        _print_result_summary(result)
+    except Music2MidiError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def refine(
+    target: Annotated[str, typer.Argument(help="Cached job_id or source audio path.")],
+    output: Annotated[Path, typer.Option("-o", "--output", help="Output MIDI file path.")],
+    job_id: Annotated[
+        str | None,
+        typer.Option("--job-id", help="Explicit job_id override."),
+    ] = None,
+    quantize: Annotated[
+        float,
+        typer.Option("--quantize", min=0.0, max=1.0, help="Quantize strength (0.0-1.0)."),
+    ] = 0.5,
+    quantize_grid: Annotated[
+        str,
+        typer.Option("--quantize-grid", help="auto | 16th | 32nd | triplet"),
+    ] = "auto",
+    harmonic_suppression: Annotated[
+        bool,
+        typer.Option("--harmonic-suppression/--no-harmonic-suppression"),
+    ] = True,
+    scale_snap: Annotated[str, typer.Option("--scale-snap", help="none | soft")] = "none",
+    tracks: Annotated[
+        str | None,
+        typer.Option("--tracks", help="Comma-separated enabled tracks."),
+    ] = None,
+    tempo_mode: Annotated[
+        TempoMode | None,
+        typer.Option("--tempo-mode", help="constant | piecewise | expressive"),
+    ] = None,
+    render_audit: Annotated[
+        bool,
+        typer.Option("--render-audit", help="Render FluidSynth audit WAV."),
+    ] = False,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """Regenerate MIDI in < 1s from cached IR without re-running ML models."""
+    try:
+        svc = TranscriptionService(cache_dir=cache_dir)
+        pp_cfg = PostProcessConfig(
+            quantize_strength=quantize,
+            quantize_grid=quantize_grid,  # type: ignore[arg-type]
+            harmonic_suppression=harmonic_suppression,
+            scale_snap=scale_snap,  # type: ignore[arg-type]
+        )
+        result = svc.refine(
+            job_id_or_audio=job_id or target,
+            output_midi=output,
+            postprocess_config=pp_cfg,
+            enabled_tracks=_parse_tracks(tracks),
+            tempo_mode=tempo_mode,
+            render_audit=render_audit,
+        )
+        _print_result_summary(result)
+    except Music2MidiError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command()
+def batch(
+    input_dir: Annotated[Path, typer.Argument(help="Directory containing input audio files.")],
+    out_dir: Annotated[Path, typer.Option("--out-dir", help="Output directory for MIDI files.")],
+    preset: Annotated[str, typer.Option("--preset", help="Preset name.")] = "balanced",
+    license_policy: Annotated[
+        LicensePolicy,
+        typer.Option("--license-policy", help="commercial_safe | strict_commercial | all"),
+    ] = "commercial_safe",
+    continue_on_error: Annotated[
+        bool,
+        typer.Option("--continue-on-error", help="Skip failing files and continue."),
+    ] = False,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """Batch-convert all supported audio files inside a directory."""
+    if not input_dir.is_dir():
+        console.print(f"[red]Input directory not found:[/red] {input_dir}")
+        raise typer.Exit(code=1)
+    files = sorted(
+        p for p in input_dir.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    )
+    if not files:
+        console.print(f"[yellow]No supported audio files found in {input_dir}.[/yellow]")
+        return
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    svc = TranscriptionService(cache_dir=cache_dir)
+    cfg = PipelineConfig.from_preset(preset=preset, license_policy=license_policy)
+    if cache_dir is not None:
+        cfg = cfg.model_copy(
+            update={"cache": cfg.cache.model_copy(update={"cache_dir": cache_dir})}
+        )
+
+    ok = 0
+    failed = 0
+    for fpath in files:
+        midi_out = out_dir / f"{fpath.stem}.mid"
+        try:
+            svc.transcribe(fpath, midi_out, config=cfg)
+            console.print(f"[green]OK[/green] {fpath.name} -> {midi_out.name}")
+            ok += 1
+        except Exception as exc:
+            failed += 1
+            console.print(f"[red]FAIL[/red] {fpath.name}: {exc}")
+            if not continue_on_error:
+                raise typer.Exit(code=1) from exc
+    console.print(f"Batch complete: {ok} succeeded, {failed} failed.")
+
+
+@models_app.command("list")
+def models_list() -> None:
+    """List all registered models with code/weight licenses and commercial safety status."""
+    reg = ModelRegistry.from_default()
+    table = Table(title="music2midi Model Registry")
+    table.add_column("ID", style="cyan")
+    table.add_column("Role")
+    table.add_column("Phase")
+    table.add_column("Code License")
+    table.add_column("Weights License")
+    table.add_column("Commercial Safe")
+    table.add_column("Fallback")
+    for spec in reg.list_models():
+        safe = "[green]yes[/green]" if spec.commercial_safe else "[red]no[/red]"
+        table.add_row(
+            spec.model_id,
+            spec.role,
+            str(spec.phase),
+            spec.code_license,
+            spec.weights_license,
+            safe,
+            spec.fallback_model_id or "-",
+        )
+    console.print(table)
+
+
+@models_app.command("download")
+def models_download(
+    preset: Annotated[str, typer.Option("--preset", help="Preset name.")] = "balanced",
+    license_policy: Annotated[
+        LicensePolicy,
+        typer.Option("--license-policy", help="commercial_safe | strict_commercial | all"),
+    ] = "commercial_safe",
+    model_dir: Annotated[
+        Path | None,
+        typer.Option("--model-dir", help="Destination model cache directory."),
+    ] = None,
+) -> None:
+    """Pre-download verified weights for a preset respecting license policy."""
+    reg = ModelRegistry.from_default()
+    cfg = PipelineConfig.from_preset(preset=preset, license_policy=license_policy)
+    plan = reg.resolve_plan(cfg)
+    seen: set[str] = set()
+    for resolved in plan.models.values():
+        mid = resolved.spec.model_id
+        if mid in seen:
+            continue
+        seen.add(mid)
+        try:
+            dest = reg.download_weights(mid, license_policy=license_policy, model_dir=model_dir)
+            if dest is not None:
+                console.print(f"[green]Downloaded[/green] {mid} -> {dest}")
+            else:
+                console.print(f"[dim]Skipped[/dim] {mid} (managed by package or DSP)")
+        except Music2MidiError as exc:
+            console.print(f"[red]Failed[/red] {mid}: {exc}")
+            raise typer.Exit(code=1) from exc
+
+
+@cache_app.command("list")
+def cache_list(
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """List cached jobs and disk consumption."""
+    store = JobCacheStore(cache_dir)
+    jobs = store.list_jobs()
+    table = Table(title=f"IR Cache ({store.root})")
+    table.add_column("Job ID", style="cyan")
+    table.add_column("Audio")
+    table.add_column("Preset")
+    table.add_column("Policy")
+    table.add_column("Status")
+    table.add_column("Size (MB)", justify="right")
+    for j in jobs:
+        table.add_row(
+            j.job_id,
+            j.source_audio_name,
+            j.preset,
+            j.license_policy,
+            j.status,
+            f"{j.cache_size_bytes / (1024 * 1024):.2f}",
+        )
+    console.print(table)
+    total_mb = store.total_size_bytes() / (1024 * 1024)
+    console.print(f"Total jobs: {len(jobs)} | Total size: {total_mb:.2f} MB")
+
+
+@cache_app.command("clean")
+def cache_clean(
+    max_gb: Annotated[
+        float | None,
+        typer.Option("--max-gb", help="Evict LRU jobs until cache <= max_gb GB."),
+    ] = None,
+    all_jobs: Annotated[
+        bool,
+        typer.Option("--all", help="Delete all cached jobs."),
+    ] = False,
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """Clean IR cache either by LRU target size or full wipe."""
+    store = JobCacheStore(cache_dir)
+    if all_jobs:
+        jobs = store.list_jobs()
+        for j in jobs:
+            store.delete_job(j.job_id)
+        console.print(f"Deleted {len(jobs)} cached jobs.")
+        return
+    target = max_gb if max_gb is not None else 0.0
+    evicted = store.enforce_lru_limit(target)
+    console.print(f"Evicted {len(evicted)} cached job(s).")
+
+
+@app.command()
+def doctor(
+    cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
+) -> None:
+    """Diagnose GPU/VRAM, ONNX providers, FFmpeg, FluidSynth/SoundFont, cache, and TensorFlow."""
+    table = Table(title="music2midi Environment Doctor")
+    table.add_column("Check", style="cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+
+    dev = resolve_device("auto")
+    vram = get_vram_gb(dev)
+    vram_txt = f"{vram:.1f} GB" if vram is not None else "N/A"
+    table.add_row("Device / VRAM", "[green]OK[/green]", f"{dev} (VRAM: {vram_txt})")
+
+    ort_spec = importlib.util.find_spec("onnxruntime")
+    providers = get_onnx_providers(dev) if ort_spec is not None else []
+    table.add_row(
+        "ONNX Runtime",
+        "[green]OK[/green]" if ort_spec is not None else "[yellow]MISSING[/yellow]",
+        ", ".join(providers) if providers else "onnxruntime not installed",
+    )
+
+    tf_spec = importlib.util.find_spec("tensorflow")
+    table.add_row(
+        "TensorFlow Check",
+        "[green]CLEAN[/green]" if tf_spec is None else "[yellow]DETECTED[/yellow]",
+        "Not installed (expected)" if tf_spec is None else "tensorflow is present in env",
+    )
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    table.add_row(
+        "FFmpeg",
+        "[green]OK[/green]" if ffmpeg_path else "[yellow]MISSING[/yellow]",
+        ffmpeg_path or "Not found on PATH",
+    )
+
+    fs_path = shutil.which("fluidsynth")
+    table.add_row(
+        "FluidSynth",
+        "[green]OK[/green]" if fs_path else "[yellow]OPTIONAL[/yellow]",
+        fs_path or "Not found (needed only for --render-audit)",
+    )
+
+    sf_path = resolve_soundfont_path()
+    table.add_row(
+        "SoundFont (.sf2)",
+        "[green]OK[/green]" if sf_path else "[yellow]OPTIONAL[/yellow]",
+        str(sf_path) if sf_path else "Not found",
+    )
+
+    for pkg in ("torch", "demucs", "audio_separator", "beat_this", "transkun", "matplotlib"):
+        present = importlib.util.find_spec(pkg) is not None
+        table.add_row(
+            f"Optional: {pkg}",
+            "[green]INSTALLED[/green]" if present else "[dim]NOT INSTALLED[/dim]",
+            "Available" if present else "Fallback active",
+        )
+
+    store = JobCacheStore(cache_dir)
+    model_dir = get_default_model_dir()
+    table.add_row("IR Cache Dir", "[green]OK[/green]", str(store.root))
+    table.add_row("Model Cache Dir", "[green]OK[/green]", str(model_dir))
+    console.print(table)
+
+
+if __name__ == "__main__":
+    app()

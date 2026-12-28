@@ -1,0 +1,9 @@
+preset: solo-bass
+device: auto
+license_policy: commercial_safe
+separation:
+  enabled: false
+transcription:
+  tracks: [bass]
+  models:
+    bass: basic_pitch_bass
