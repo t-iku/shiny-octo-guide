@@ -13,7 +13,12 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeEl
 from rich.table import Table
 
 from music2midi.cache import JobCacheStore
-from music2midi.config import PipelineConfig, PostProcessConfig
+from music2midi.config import (
+    PipelineConfig,
+    PostProcessConfig,
+    TheoryConfig,
+    parse_theory_steps_spec,
+)
 from music2midi.exceptions import Music2MidiError
 from music2midi.registry import ModelRegistry, get_default_model_dir
 from music2midi.schemas.events import ProgressEvent
@@ -43,6 +48,25 @@ def _parse_tracks(raw: str | None) -> list[str] | None:
     return items or None
 
 
+def _build_theory_overrides(
+    *,
+    theory_steps: str | None,
+    theory_step1: bool | None,
+    theory_step2: bool | None,
+    theory_step3: bool | None,
+) -> dict[str, bool]:
+    flags: dict[str, bool] = {}
+    if theory_steps is not None:
+        flags.update(parse_theory_steps_spec(theory_steps))
+    if theory_step1 is not None:
+        flags["step1_harmony"] = theory_step1
+    if theory_step2 is not None:
+        flags["step2_idiom"] = theory_step2
+    if theory_step3 is not None:
+        flags["step3_groove"] = theory_step3
+    return flags
+
+
 def _build_overrides(
     *,
     quantize: float | None,
@@ -54,12 +78,24 @@ def _build_overrides(
     pianoroll_png: bool,
     cache_dir: Path | None,
     device: str | None,
+    theory_steps: str | None = None,
+    theory_step1: bool | None = None,
+    theory_step2: bool | None = None,
+    theory_step3: bool | None = None,
 ) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if device is not None:
         overrides["device"] = device
     if quantize is not None:
         overrides.setdefault("postprocessing", {})["quantize_strength"] = quantize
+    theory_flags = _build_theory_overrides(
+        theory_steps=theory_steps,
+        theory_step1=theory_step1,
+        theory_step2=theory_step2,
+        theory_step3=theory_step3,
+    )
+    if theory_flags:
+        overrides.setdefault("postprocessing", {})["theory"] = theory_flags
     if tempo_mode is not None:
         overrides.setdefault("structure", {})["tempo_mode"] = tempo_mode
     if beat_model is not None:
@@ -92,6 +128,10 @@ def _print_result_summary(result: Any) -> None:
     table.add_row("Tuning Offset", f"{rep.tuning_offset_cents:+.1f} cents")
     notes_str = ", ".join(f"{k}:{v}" for k, v in rep.track_note_counts.items()) or "(none)"
     table.add_row("Track Notes", notes_str)
+    if rep.theory_applied_steps:
+        table.add_row("Theory Steps", ", ".join(rep.theory_applied_steps))
+        stats_str = ", ".join(f"{k}={v}" for k, v in rep.theory_stats.items()) or "no edits needed"
+        table.add_row("Theory Refinements", stats_str)
     if result.artifacts.audit_wav_path:
         table.add_row("Audit WAV", str(result.artifacts.audit_wav_path))
     if result.artifacts.ab_mix_wav_path:
@@ -137,6 +177,34 @@ def transcribe(
         float | None,
         typer.Option("--quantize", min=0.0, max=1.0, help="Quantize strength (0.0-1.0)."),
     ] = None,
+    theory_steps: Annotated[
+        str | None,
+        typer.Option(
+            "--theory-steps",
+            help="Optional music-theory steps: none | all | comma-separated 1,2,3.",
+        ),
+    ] = None,
+    theory_step1: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step1/--no-theory-step1",
+            help="Step 1: Hybrid harmony, local key, pitch snap & chord-boundary bleed trim.",
+        ),
+    ] = None,
+    theory_step2: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step2/--no-theory-step2",
+            help="Step 2: Guitar 6-string idiom, drum 4-limb limit & melodic leap smoothing.",
+        ),
+    ] = None,
+    theory_step3: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step3/--no-theory-step3",
+            help="Step 3: Kick x Bass sync, swing/metrical quantize & duration normalization.",
+        ),
+    ] = None,
     tempo_mode: Annotated[
         TempoMode | None,
         typer.Option("--tempo-mode", help="constant | piecewise | expressive"),
@@ -165,18 +233,22 @@ def transcribe(
     cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
 ) -> None:
     """Convert an audio file to a synchronized multi-track MIDI file."""
-    overrides = _build_overrides(
-        quantize=quantize,
-        tempo_mode=tempo_mode,
-        beat_model=beat_model,
-        tracks=tracks,
-        render_audit=render_audit,
-        split_tracks=split_tracks,
-        pianoroll_png=pianoroll_png,
-        cache_dir=cache_dir,
-        device=device,
-    )
     try:
+        overrides = _build_overrides(
+            quantize=quantize,
+            tempo_mode=tempo_mode,
+            beat_model=beat_model,
+            tracks=tracks,
+            render_audit=render_audit,
+            split_tracks=split_tracks,
+            pianoroll_png=pianoroll_png,
+            cache_dir=cache_dir,
+            device=device,
+            theory_steps=theory_steps,
+            theory_step1=theory_step1,
+            theory_step2=theory_step2,
+            theory_step3=theory_step3,
+        )
         cfg = (
             PipelineConfig.from_yaml(config_file, overrides=overrides)
             if config_file is not None
@@ -232,6 +304,34 @@ def refine(
         typer.Option("--harmonic-suppression/--no-harmonic-suppression"),
     ] = True,
     scale_snap: Annotated[str, typer.Option("--scale-snap", help="none | soft")] = "none",
+    theory_steps: Annotated[
+        str | None,
+        typer.Option(
+            "--theory-steps",
+            help="Optional music-theory steps: none | all | comma-separated 1,2,3.",
+        ),
+    ] = None,
+    theory_step1: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step1/--no-theory-step1",
+            help="Step 1: Hybrid harmony, local key, pitch snap & chord-boundary bleed trim.",
+        ),
+    ] = None,
+    theory_step2: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step2/--no-theory-step2",
+            help="Step 2: Guitar 6-string idiom, drum 4-limb limit & melodic leap smoothing.",
+        ),
+    ] = None,
+    theory_step3: Annotated[
+        bool | None,
+        typer.Option(
+            "--theory-step3/--no-theory-step3",
+            help="Step 3: Kick x Bass sync, swing/metrical quantize & duration normalization.",
+        ),
+    ] = None,
     tracks: Annotated[
         str | None,
         typer.Option("--tracks", help="Comma-separated enabled tracks."),
@@ -249,11 +349,18 @@ def refine(
     """Regenerate MIDI in < 1s from cached IR without re-running ML models."""
     try:
         svc = TranscriptionService(cache_dir=cache_dir)
+        theory_flags = _build_theory_overrides(
+            theory_steps=theory_steps,
+            theory_step1=theory_step1,
+            theory_step2=theory_step2,
+            theory_step3=theory_step3,
+        )
         pp_cfg = PostProcessConfig(
             quantize_strength=quantize,
             quantize_grid=quantize_grid,  # type: ignore[arg-type]
             harmonic_suppression=harmonic_suppression,
             scale_snap=scale_snap,  # type: ignore[arg-type]
+            theory=TheoryConfig(**theory_flags),
         )
         result = svc.refine(
             job_id_or_audio=job_id or target,
@@ -278,6 +385,13 @@ def batch(
         LicensePolicy,
         typer.Option("--license-policy", help="commercial_safe | strict_commercial | all"),
     ] = "commercial_safe",
+    theory_steps: Annotated[
+        str | None,
+        typer.Option(
+            "--theory-steps",
+            help="Optional music-theory steps: none | all | comma-separated 1,2,3.",
+        ),
+    ] = None,
     continue_on_error: Annotated[
         bool,
         typer.Option("--continue-on-error", help="Skip failing files and continue."),
@@ -297,11 +411,27 @@ def batch(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     svc = TranscriptionService(cache_dir=cache_dir)
-    cfg = PipelineConfig.from_preset(preset=preset, license_policy=license_policy)
-    if cache_dir is not None:
-        cfg = cfg.model_copy(
-            update={"cache": cfg.cache.model_copy(update={"cache_dir": cache_dir})}
+    try:
+        overrides = _build_overrides(
+            quantize=None,
+            tempo_mode=None,
+            beat_model=None,
+            tracks=None,
+            render_audit=False,
+            split_tracks=False,
+            pianoroll_png=False,
+            cache_dir=cache_dir,
+            device=None,
+            theory_steps=theory_steps,
         )
+        cfg = PipelineConfig.from_preset(
+            preset=preset,
+            license_policy=license_policy,
+            overrides=overrides,
+        )
+    except Music2MidiError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
 
     ok = 0
     failed = 0

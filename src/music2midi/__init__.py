@@ -1,6 +1,6 @@
 """music2midi: High-accuracy multi-track Audio-to-MIDI conversion library."""
 
-from music2midi.config import PipelineConfig, PostProcessConfig
+from music2midi.config import PipelineConfig, PostProcessConfig, TheoryConfig
 from music2midi.exceptions import (
     AudioInputError,
     ConfigurationError,
@@ -62,6 +62,7 @@ __all__ = [
     "ProgressEvent",
     "ResolvedPlan",
     "TempoSegment",
+    "TheoryConfig",
     "TimeSignatureEvent",
     "TrackIR",
     "TranscriptionReport",

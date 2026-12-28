@@ -29,7 +29,7 @@ from music2midi.stages.export import (
     render_audit_audio,
     render_pianoroll_png,
 )
-from music2midi.stages.postprocess import ProcessedTrack, postprocess_track
+from music2midi.stages.postprocess import ProcessedTrack, postprocess_ensemble
 from music2midi.stages.preprocess import preprocess_audio, shift_pitch_preserve_length
 from music2midi.stages.separate import BaseSeparator, StemData, separate_audio
 from music2midi.stages.structure import analyze_structure, recompute_beat_grid_tempo
@@ -121,7 +121,6 @@ class Pipeline:
         _emit(on_progress, job_id, "postprocess", 0.80, 0.0, "Post-processing notes...", t0)
         t_s5 = time.perf_counter()
         target_set = set(enabled_tracks) if enabled_tracks is not None else None
-        processed_tracks: list[ProcessedTrack] = []
         out_of_scale_map: dict[str, float] = {}
 
         ordered_names: list[TrackKind] = [
@@ -130,43 +129,28 @@ class Pipeline:
             if tr in track_irs and (target_set is None or tr in target_set)
         ]
 
-        for name in ordered_names:
-            ir = track_irs[name]
-            if not ir.active or not ir.notes:
-                if ir.controls:
-                    processed_tracks.append(
-                        postprocess_track(
-                            ir,
-                            effective_grid,
-                            postprocess_config,
-                            ppq=output_config.ppq,
-                            stem_audio=None,
-                            sr=manifest.sample_rate,
-                        )
-                    )
-                continue
-            stem_audio: np.ndarray | None = None
-            stem_sr = manifest.sample_rate
-            if (
-                recalibrate_with_stems
-                and postprocess_config.recalibrate_velocity_from_audio
-                and not ir.is_drum
-                and ir.source_model != "transkun_v2"
-            ):
-                loaded_stem = cache.load_stem(job_id, name)
-                if loaded_stem is not None:
-                    stem_audio, stem_sr = loaded_stem
-            proc = postprocess_track(
-                ir,
-                effective_grid,
-                postprocess_config,
-                ppq=output_config.ppq,
-                stem_audio=stem_audio,
-                sr=stem_sr,
-            )
-            processed_tracks.append(proc)
-            if not ir.is_drum:
-                out_of_scale_map[name] = round(proc.out_of_scale_ratio, 4)
+        ordered_irs: list[TrackIR] = [track_irs[name] for name in ordered_names]
+        stem_audios: dict[TrackKind, tuple[np.ndarray, int]] = {}
+        if recalibrate_with_stems and postprocess_config.recalibrate_velocity_from_audio:
+            for ir in ordered_irs:
+                if ir.active and ir.notes and not ir.is_drum and ir.source_model != "transkun_v2":
+                    loaded_stem = cache.load_stem(job_id, ir.track_name)
+                    if loaded_stem is not None:
+                        stem_audios[ir.track_name] = loaded_stem
+
+        ensemble_res = postprocess_ensemble(
+            ordered_irs=ordered_irs,
+            beat_grid=effective_grid,
+            config=postprocess_config,
+            ppq=output_config.ppq,
+            stem_audios=stem_audios,
+            default_sr=manifest.sample_rate,
+        )
+        processed_tracks: list[ProcessedTrack] = ensemble_res.tracks
+        effective_grid = ensemble_res.beat_grid
+        for proc in processed_tracks:
+            if not proc.track_ir.is_drum and proc.notes:
+                out_of_scale_map[proc.track_ir.track_name] = round(proc.out_of_scale_ratio, 4)
 
         stage_timings["postprocess"] = round(time.perf_counter() - t_s5, 4)
         _emit(on_progress, job_id, "postprocess", 0.90, 1.0, "Post-processing complete.", t0)
@@ -243,6 +227,8 @@ class Pipeline:
             models_audit=list(manifest.models_audit),
             warnings=list(warnings),
             out_of_scale_ratio=out_of_scale_map,
+            theory_applied_steps=list(ensemble_res.theory_diagnostics.applied_steps),
+            theory_stats=dict(ensemble_res.theory_diagnostics.stats),
         )
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")

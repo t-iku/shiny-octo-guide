@@ -35,3 +35,5 @@ class TranscriptionReport(BaseModel):
     models_audit: list[ModelLicenseAudit]
     warnings: list[str] = Field(default_factory=list)
     out_of_scale_ratio: dict[str, float] = Field(default_factory=dict)
+    theory_applied_steps: list[str] = Field(default_factory=list)
+    theory_stats: dict[str, int] = Field(default_factory=dict)

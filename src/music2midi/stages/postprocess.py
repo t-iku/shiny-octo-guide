@@ -17,6 +17,21 @@ from music2midi.schemas.ir import (
     TrackIR,
     TrackKind,
 )
+from music2midi.stages.theory import (
+    HarmonyWindow,
+    TheoryDiagnostics,
+    align_kick_and_bass,
+    apply_harmonic_pitch_correction,
+    enforce_drum_limb_constraints,
+    enforce_guitar_idiom,
+    estimate_hybrid_harmony,
+    estimate_local_swing_ratio,
+    normalize_musical_durations_ticks,
+    quantize_tick_metrical,
+    smooth_melodic_leaps,
+    smooth_metrical_velocities,
+    trim_chord_boundary_bleed,
+)
 from music2midi.utils.audio import linear_to_db
 from music2midi.utils.midi import TRACK_MIDI_SPECS, TempoTickMapper, scale_pitch_classes
 
@@ -46,6 +61,15 @@ class ProcessedTrack:
     notes: list[ProcessedNote] = field(default_factory=list)
     controls: list[ProcessedControl] = field(default_factory=list)
     out_of_scale_ratio: float = 0.0
+
+
+@dataclass
+class EnsemblePostProcessResult:
+    """Stage 5 ensemble post-processing output including refined BeatGrid and theory stats."""
+
+    tracks: list[ProcessedTrack]
+    beat_grid: BeatGrid
+    theory_diagnostics: TheoryDiagnostics
 
 
 def _filter_range_and_min_duration(
@@ -227,19 +251,32 @@ def compute_scale_diagnostics_and_snap(
     estimated_key: str,
     is_drum: bool,
     scale_snap: str = "none",
+    harmony_windows: list[HarmonyWindow] | None = None,
 ) -> tuple[list[NoteEvent], float]:
     """Compute fraction of out-of-scale notes and optionally apply soft snapping."""
     if not notes or is_drum:
         return list(notes), 0.0
 
-    pcs = scale_pitch_classes(estimated_key)
-    out_of_scale = sum(1 for n in notes if (n.pitch % 12) not in pcs)
+    default_pcs = scale_pitch_classes(estimated_key)
+
+    def _pcs_at(t_sec: float) -> frozenset[int]:
+        if harmony_windows:
+            for w in harmony_windows:
+                if w.start_sec <= t_sec < w.end_sec:
+                    return w.extended_scale_pcs
+            return harmony_windows[-1].extended_scale_pcs
+        return default_pcs
+
+    out_of_scale = sum(
+        1 for n in notes if (n.pitch % 12) not in _pcs_at(0.5 * (n.onset_sec + n.offset_sec))
+    )
     ratio = float(out_of_scale) / float(len(notes))
     if scale_snap != "soft":
         return list(notes), ratio
 
     snapped: list[NoteEvent] = []
     for n in notes:
+        pcs = _pcs_at(0.5 * (n.onset_sec + n.offset_sec))
         if (n.pitch % 12) in pcs:
             snapped.append(n)
             continue
@@ -362,26 +399,20 @@ def enforce_tick_integrity(
     return final
 
 
-def postprocess_track(
+def _preclean_track_notes(
     track_ir: TrackIR,
-    beat_grid: BeatGrid,
     config: PostProcessConfig,
-    ppq: int = 480,
-    stem_audio: np.ndarray | None = None,
-    sr: int = 44100,
-) -> ProcessedTrack:
-    """Execute full Stage 5 post-processing on a single TrackIR."""
+    stem_audio: np.ndarray | None,
+    sr: int,
+) -> list[NoteEvent]:
     track_name = track_ir.track_name
     is_drum = track_ir.is_drum
     min_ms = float(config.min_note_duration_ms.get(track_name, 40.0))
 
     notes = _filter_range_and_min_duration(track_ir.notes, track_name, min_ms)
-
     if config.harmonic_suppression:
         notes = suppress_harmonic_ghosts(notes, track_name)
-
     notes = merge_fragments_and_trim_overlaps_sec(notes, is_drum=is_drum)
-
     if (
         config.recalibrate_velocity_from_audio
         and not is_drum
@@ -389,18 +420,52 @@ def postprocess_track(
         and stem_audio is not None
     ):
         notes = recalibrate_velocity_from_audio(notes, stem_audio, sr)
+    return notes
+
+
+def _apply_step2_idiom_track(
+    notes: list[NoteEvent],
+    track_name: TrackKind,
+    beat_grid: BeatGrid,
+    config: PostProcessConfig,
+    diag: TheoryDiagnostics,
+) -> list[NoteEvent]:
+    min_sec = max(0.005, float(config.min_note_duration_ms.get(track_name, 40.0)) / 1000.0)
+    t_cfg = config.theory
+    if track_name == "guitar":
+        return enforce_guitar_idiom(notes, t_cfg, min_duration_sec=min_sec, diag=diag)
+    if track_name == "drums":
+        return enforce_drum_limb_constraints(notes, beat_grid, t_cfg, diag=diag)
+    if track_name in ("vocals", "bass"):
+        return smooth_melodic_leaps(notes, track_name, t_cfg, diag=diag)
+    return notes
+
+
+def _finalize_track_ticks(
+    track_ir: TrackIR,
+    notes: list[NoteEvent],
+    controls: list[ControlEvent],
+    beat_grid: BeatGrid,
+    config: PostProcessConfig,
+    ppq: int,
+    harmony_windows: list[HarmonyWindow] | None,
+    diag: TheoryDiagnostics,
+) -> ProcessedTrack:
+    track_name = track_ir.track_name
+    is_drum = track_ir.is_drum
+    t_cfg = config.theory
 
     notes, out_of_scale_ratio = compute_scale_diagnostics_and_snap(
         notes,
         beat_grid.estimated_key,
         is_drum=is_drum,
         scale_snap=config.scale_snap,
+        harmony_windows=harmony_windows,
     )
 
     mapper = TempoTickMapper(beat_grid.tempo_map, ppq=ppq)
     effective_strength = 0.0 if beat_grid.beat_fallback_used else config.quantize_strength
 
-    # Group note onset ticks per quarter-beat window for local auto grid selection.
     raw_on_ticks = [mapper.sec_to_tick(n.onset_sec) for n in notes]
     beat_bins: dict[int, list[int]] = {}
     for tk in raw_on_ticks:
@@ -410,19 +475,37 @@ def postprocess_track(
     for b_idx, tks in beat_bins.items():
         bar_subdivs[b_idx] = _choose_local_grid_subdivisions(tks, ppq, config.quantize_grid)
 
-    processed_notes: list[ProcessedNote] = []
+    use_step3 = t_cfg.step3_groove and not beat_grid.beat_fallback_used
+    swing_ratio = 0.50
+    if use_step3 and t_cfg.preserve_swing and config.quantize_grid in ("auto", "16th"):
+        swing_ratio = estimate_local_swing_ratio(raw_on_ticks, ppq=ppq)
+        if swing_ratio > 0.55:
+            diag.inc("swing_tracks_detected")
+
+    tick_tuples: list[tuple[NoteEvent, int, int]] = []
     for n, raw_on_tk in zip(notes, raw_on_ticks, strict=False):
         raw_off_tk = max(raw_on_tk + 1, mapper.sec_to_tick(n.offset_sec))
-        raw_dur_sec = max(1e-6, n.offset_sec - n.onset_sec)
-
         if effective_strength > 0.0:
             subdiv = bar_subdivs.get(raw_on_tk // ppq, 4)
             step_tk = float(ppq) / float(subdiv)
-            q_on_tk = _quantize_tick_value(
-                raw_on_tk, step_tk, effective_strength, config.quantize_max_window_ratio
-            )
+            if use_step3 and (t_cfg.metrical_hierarchy_quantize or swing_ratio > 0.55):
+                q_on_tk = quantize_tick_metrical(
+                    raw_tick=raw_on_tk,
+                    ppq=ppq,
+                    subdiv=subdiv,
+                    strength=effective_strength,
+                    max_window_ratio=config.quantize_max_window_ratio,
+                    confidence=n.confidence,
+                    swing_ratio=swing_ratio,
+                    time_sigs=beat_grid.time_signatures,
+                    use_hierarchy=t_cfg.metrical_hierarchy_quantize,
+                )
+            else:
+                q_on_tk = _quantize_tick_value(
+                    raw_on_tk, step_tk, effective_strength, config.quantize_max_window_ratio
+                )
+
             if is_drum:
-                # Keep drum note duration proportional/consistent.
                 q_off_tk = q_on_tk + max(1, raw_off_tk - raw_on_tk)
             else:
                 q_off_tk = _quantize_tick_value(
@@ -430,36 +513,45 @@ def postprocess_track(
                 )
                 if q_off_tk <= q_on_tk:
                     q_off_tk = q_on_tk + max(20, ppq // 8)
-            q_on_sec = mapper.tick_to_sec(q_on_tk)
-            q_off_sec = max(q_on_sec + 1e-3, mapper.tick_to_sec(q_off_tk))
-            q_dur_sec = q_off_sec - q_on_sec
-            scale_ratio = q_dur_sec / raw_dur_sec
-            scaled_bends = [
-                PitchBendPoint(
-                    rel_time_sec=max(0.0, min(q_dur_sec, pb.rel_time_sec * scale_ratio)),
-                    cents=pb.cents,
-                )
-                for pb in n.pitch_bends
-            ]
-            updated_note = n.model_copy(
-                update={
-                    "onset_sec": q_on_sec,
-                    "offset_sec": q_off_sec,
-                    "pitch_bends": scaled_bends,
-                }
-            )
         else:
             q_on_tk = raw_on_tk
             q_off_tk = raw_off_tk
-            updated_note = n
 
-        processed_notes.append(
-            ProcessedNote(note=updated_note, onset_tick=q_on_tk, offset_tick=q_off_tk)
+        tick_tuples.append((n, q_on_tk, q_off_tk))
+
+    if use_step3 and t_cfg.normalize_note_durations and not is_drum:
+        chord_boundary_ticks: list[int] = []
+        if harmony_windows and len(harmony_windows) >= 2:
+            for w_a, w_b in zip(harmony_windows[:-1], harmony_windows[1:], strict=False):
+                if w_a.chord_label != w_b.chord_label:
+                    chord_boundary_ticks.append(mapper.sec_to_tick(w_b.start_sec))
+        tick_tuples = normalize_musical_durations_ticks(
+            tick_tuples,
+            track_name=track_name,
+            ppq=ppq,
+            strength=effective_strength,
+            windows=harmony_windows or [],
+            chord_boundary_ticks=sorted(set(chord_boundary_ticks)),
+            diag=diag,
         )
 
+    if t_cfg.step3_groove and t_cfg.metrical_velocity_smoothing:
+        tick_tuples = smooth_metrical_velocities(
+            tick_tuples,
+            track_name=track_name,
+            ppq=ppq,
+            time_sigs=beat_grid.time_signatures,
+            config=t_cfg,
+            diag=diag,
+        )
+
+    processed_notes = [
+        ProcessedNote(note=n, onset_tick=on_tk, offset_tick=off_tk)
+        for n, on_tk, off_tk in tick_tuples
+    ]
     processed_notes = enforce_tick_integrity(processed_notes, ppq=ppq, is_drum=is_drum)
 
-    # Sync second-space timestamps to final enforced tick coordinates.
+    # Sync second-space timestamps and relative pitch bends to final enforced tick coordinates.
     synced_notes: list[ProcessedNote] = []
     for item in processed_notes:
         on_sec = mapper.tick_to_sec(item.onset_tick)
@@ -489,7 +581,7 @@ def postprocess_track(
 
     processed_controls = [
         ProcessedControl(control=c, tick=max(0, mapper.sec_to_tick(c.time_sec)))
-        for c in sorted(track_ir.controls, key=lambda c: (c.time_sec, c.cc_number))
+        for c in sorted(controls, key=lambda c: (c.time_sec, c.cc_number))
     ]
 
     return ProcessedTrack(
@@ -498,3 +590,137 @@ def postprocess_track(
         controls=processed_controls,
         out_of_scale_ratio=out_of_scale_ratio,
     )
+
+
+def postprocess_ensemble(
+    ordered_irs: list[TrackIR],
+    beat_grid: BeatGrid,
+    config: PostProcessConfig,
+    ppq: int = 480,
+    stem_audios: dict[TrackKind, tuple[np.ndarray, int]] | None = None,
+    default_sr: int = 44100,
+) -> EnsemblePostProcessResult:
+    """Execute Stage 5 across an ensemble of tracks with optional Step 1-3 theory refinement."""
+    t_cfg = config.theory
+    diag = TheoryDiagnostics(applied_steps=t_cfg.enabled_step_names)
+    stems = stem_audios or {}
+
+    track_notes: dict[TrackKind, list[NoteEvent]] = {}
+    track_controls: dict[TrackKind, list[ControlEvent]] = {}
+    active_irs: list[TrackIR] = []
+
+    for ir in ordered_irs:
+        if not ir.active or not ir.notes:
+            if ir.controls:
+                active_irs.append(ir)
+                track_notes[ir.track_name] = []
+                track_controls[ir.track_name] = list(ir.controls)
+            continue
+        active_irs.append(ir)
+        stem_pair = stems.get(ir.track_name)
+        s_audio = stem_pair[0] if stem_pair is not None else None
+        s_sr = stem_pair[1] if stem_pair is not None else default_sr
+        track_notes[ir.track_name] = _preclean_track_notes(ir, config, s_audio, s_sr)
+        track_controls[ir.track_name] = list(ir.controls)
+
+    # Step 2: Instrument idiom & physical playing constraints (run before harmony voting)
+    if t_cfg.step2_idiom:
+        for ir in active_irs:
+            tname = ir.track_name
+            if track_notes.get(tname):
+                track_notes[tname] = _apply_step2_idiom_track(
+                    track_notes[tname], tname, beat_grid, config, diag
+                )
+
+    # Step 1: Hybrid Viterbi harmony, voice-leading pitch correction & chord-boundary bleed trim
+    harmony_windows: list[HarmonyWindow] | None = None
+    effective_grid = beat_grid
+    if t_cfg.step1_harmony:
+        harmony_windows, refined_chords = estimate_hybrid_harmony(track_notes, beat_grid, t_cfg)
+        if refined_chords:
+            effective_grid = beat_grid.model_copy(update={"chords": refined_chords})
+            diag.inc("chords_refined", sum(1 for c in refined_chords if c.chord != "N"))
+        for ir in active_irs:
+            tname = ir.track_name
+            if not track_notes.get(tname) or ir.is_drum:
+                continue
+            min_sec = max(0.005, float(config.min_note_duration_ms.get(tname, 40.0)) / 1000.0)
+            corrected = apply_harmonic_pitch_correction(
+                track_notes[tname],
+                track_name=tname,
+                windows=harmony_windows,
+                beat_grid=effective_grid,
+                config=t_cfg,
+                diag=diag,
+            )
+            trimmed_notes, updated_ctrls = trim_chord_boundary_bleed(
+                corrected,
+                track_controls[tname],
+                track_name=tname,
+                windows=harmony_windows,
+                config=t_cfg,
+                min_duration_sec=min_sec,
+                diag=diag,
+            )
+            track_notes[tname] = merge_fragments_and_trim_overlaps_sec(trimmed_notes, is_drum=False)
+            track_controls[tname] = updated_ctrls
+
+    # Step 3 (cross-track phase): Kick x Bass onset lock
+    if t_cfg.step3_groove:
+        min_bass_sec = max(0.005, float(config.min_note_duration_ms.get("bass", 50.0)) / 1000.0)
+        align_kick_and_bass(track_notes, t_cfg, min_bass_dur_sec=min_bass_sec, diag=diag)
+
+    # Finalize tick quantization, Step 3 metrical groove/duration/velocity, and integrity guards
+    processed_tracks: list[ProcessedTrack] = []
+    for ir in active_irs:
+        tname = ir.track_name
+        proc = _finalize_track_ticks(
+            ir,
+            notes=track_notes[tname],
+            controls=track_controls[tname],
+            beat_grid=effective_grid,
+            config=config,
+            ppq=ppq,
+            harmony_windows=harmony_windows,
+            diag=diag,
+        )
+        processed_tracks.append(proc)
+
+    return EnsemblePostProcessResult(
+        tracks=processed_tracks,
+        beat_grid=effective_grid,
+        theory_diagnostics=diag,
+    )
+
+
+def postprocess_track(
+    track_ir: TrackIR,
+    beat_grid: BeatGrid,
+    config: PostProcessConfig,
+    ppq: int = 480,
+    stem_audio: np.ndarray | None = None,
+    sr: int = 44100,
+) -> ProcessedTrack:
+    """Execute full Stage 5 post-processing on a single TrackIR."""
+    if not track_ir.active or not track_ir.notes:
+        if not track_ir.controls:
+            return ProcessedTrack(track_ir=track_ir)
+        mapper = TempoTickMapper(beat_grid.tempo_map, ppq=ppq)
+        processed_controls = [
+            ProcessedControl(control=c, tick=max(0, mapper.sec_to_tick(c.time_sec)))
+            for c in sorted(track_ir.controls, key=lambda c: (c.time_sec, c.cc_number))
+        ]
+        return ProcessedTrack(track_ir=track_ir, controls=processed_controls)
+
+    stems: dict[TrackKind, tuple[np.ndarray, int]] = {}
+    if stem_audio is not None:
+        stems[track_ir.track_name] = (stem_audio, sr)
+    res = postprocess_ensemble(
+        [track_ir],
+        beat_grid=beat_grid,
+        config=config,
+        ppq=ppq,
+        stem_audios=stems,
+        default_sr=sr,
+    )
+    return res.tracks[0] if res.tracks else ProcessedTrack(track_ir=track_ir)

@@ -79,6 +79,87 @@ class TranscriptionConfig(BaseModel):
     chunk_overlap_sec: float = Field(default=4.0, ge=0.0)
 
 
+class TheoryConfig(BaseModel):
+    """Optional music-theoretic post-processing configuration (Steps 1-3)."""
+
+    # Step 1: Hybrid Viterbi harmony, local key, voice-leading pitch snap & chord-boundary trim
+    step1_harmony: bool = False
+    harmony_viterbi_smooth: bool = True
+    local_key_window_bars: int = Field(default=4, ge=1, le=32)
+    protect_confidence_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
+    snap_confidence_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    drop_dissonant_ghosts: bool = True
+    chord_boundary_trim: bool = True
+    chord_boundary_pedal_reset: bool = True
+
+    # Step 2: Instrument idiom & physical playing constraints
+    step2_idiom: bool = False
+    guitar_max_polyphony: int = Field(default=6, ge=1, le=12)
+    guitar_max_fret_span: int = Field(default=5, ge=3, le=12)
+    drums_four_limb_limit: bool = True
+    melodic_leap_smoothing: bool = True
+
+    # Step 3: Ensemble sync, metrical hierarchy groove quantize & musical duration normalization
+    step3_groove: bool = False
+    kick_bass_lock_ms: float = Field(default=30.0, ge=0.0, le=80.0)
+    metrical_hierarchy_quantize: bool = True
+    preserve_swing: bool = True
+    normalize_note_durations: bool = True
+    metrical_velocity_smoothing: bool = True
+
+    @property
+    def any_enabled(self) -> bool:
+        """Return True if at least one music-theory refinement step is active."""
+        return self.step1_harmony or self.step2_idiom or self.step3_groove
+
+    @property
+    def enabled_step_names(self) -> list[str]:
+        """Return ordered identifiers of enabled music-theory steps."""
+        names: list[str] = []
+        if self.step1_harmony:
+            names.append("step1_harmony")
+        if self.step2_idiom:
+            names.append("step2_idiom")
+        if self.step3_groove:
+            names.append("step3_groove")
+        return names
+
+
+def parse_theory_steps_spec(raw: str) -> dict[str, bool]:
+    """Parse CLI/config theory step selector (e.g. 'all', 'none', '1,2', 'step1,step3')."""
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned in ("none", "off", "false", "0"):
+        return {"step1_harmony": False, "step2_idiom": False, "step3_groove": False}
+    if cleaned == "all":
+        return {"step1_harmony": True, "step2_idiom": True, "step3_groove": True}
+
+    flags = {"step1_harmony": False, "step2_idiom": False, "step3_groove": False}
+    token_map = {
+        "1": "step1_harmony",
+        "step1": "step1_harmony",
+        "step1_harmony": "step1_harmony",
+        "harmony": "step1_harmony",
+        "2": "step2_idiom",
+        "step2": "step2_idiom",
+        "step2_idiom": "step2_idiom",
+        "idiom": "step2_idiom",
+        "3": "step3_groove",
+        "step3": "step3_groove",
+        "step3_groove": "step3_groove",
+        "groove": "step3_groove",
+    }
+    for part in cleaned.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok not in token_map:
+            raise ConfigurationError(
+                f"Invalid theory step '{tok}'. Expected 'all', 'none', or comma-separated 1,2,3."
+            )
+        flags[token_map[tok]] = True
+    return flags
+
+
 class PostProcessConfig(BaseModel):
     """Stage 5 musical post-processing configuration."""
 
@@ -98,6 +179,7 @@ class PostProcessConfig(BaseModel):
             "other": 40.0,
         }
     )
+    theory: TheoryConfig = Field(default_factory=TheoryConfig)
 
 
 class OutputConfig(BaseModel):

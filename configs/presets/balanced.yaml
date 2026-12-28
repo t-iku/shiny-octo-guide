@@ -50,6 +50,10 @@ postprocessing:
     bass: 50
     guitar: 40
     other: 40
+  theory:
+    step1_harmony: false
+    step2_idiom: false
+    step3_groove: false
 
 output:
   ppq: 480

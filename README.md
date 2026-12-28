@@ -51,17 +51,21 @@ music2midi models list
 # フルミックス変換（商用安全既定）
 music2midi transcribe input.wav -o output.mid --preset balanced
 
+# 音楽理論補正（Step 1: 和声・コード境界濁り除去 / Step 2: 楽器物理制約 / Step 3: グルーヴ・音価整形）を任意選択
+music2midi transcribe input.wav -o output_theory.mid --preset balanced --theory-steps 1,2,3
+music2midi transcribe input.wav -o output_harmony.mid --preset balanced --theory-step1 --theory-step2
+
 # 研究/個人利用向け最高精度モード（RoFormer + De-Reverb + A/B 試聴 WAV）
 music2midi transcribe input.flac -o output.mid --preset ultra --license-policy all --render-audit
 
 # ソロ楽器バイパス
 music2midi transcribe piano.wav -o piano.mid --preset solo-piano
 
-# IR キャッシュを使った高速再調整（< 1 秒）
-music2midi refine input.wav -o output_tight.mid --quantize 0.85 --tracks piano,bass,drums
+# IR キャッシュを使った高速再調整（< 1 秒、再推論なしで音楽理論補正の ON/OFF 聴き比べが可能）
+music2midi refine input.wav -o output_tight.mid --quantize 0.85 --theory-steps all --tracks piano,bass,drums
 
 # フォルダ一括処理・キャッシュ管理
-music2midi batch ./audio_dir --out-dir ./midi_dir --continue-on-error
+music2midi batch ./audio_dir --out-dir ./midi_dir --theory-steps 1,2 --continue-on-error
 music2midi cache list
 music2midi cache clean --max-gb 5.0
 ```
@@ -69,7 +73,7 @@ music2midi cache clean --max-gb 5.0
 ### Python Service API
 ```python
 from pathlib import Path
-from music2midi import PipelineConfig, PostProcessConfig, TranscriptionService
+from music2midi import PipelineConfig, PostProcessConfig, TheoryConfig, TranscriptionService
 
 config = PipelineConfig.from_preset("balanced", license_policy="commercial_safe")
 service = TranscriptionService()
@@ -84,7 +88,10 @@ result = service.transcribe(
 refined = service.refine(
     job_id_or_audio=result.job_id,
     output_midi=Path("song_tight.mid"),
-    postprocess_config=PostProcessConfig(quantize_strength=0.85),
+    postprocess_config=PostProcessConfig(
+        quantize_strength=0.85,
+        theory=TheoryConfig(step1_harmony=True, step2_idiom=True, step3_groove=True),
+    ),
     enabled_tracks=["piano", "bass", "drums"],
 )
 pianoroll = service.get_pianoroll_payload(result.job_id)
