@@ -280,6 +280,16 @@ class JobCacheStore:
         )
         return path
 
+    def get_vocal_f0_path(self, job_id: str) -> Path | None:
+        """Return cached vocals_f0.npz path if present."""
+        path = self.job_dir(job_id) / "raw_transcription" / "vocals_f0.npz"
+        return path if path.is_file() else None
+
+    def get_preprocessed_wav_path(self, job_id: str) -> Path | None:
+        """Return cached preprocessed.wav path if present."""
+        path = self.job_dir(job_id) / "preprocessed.wav"
+        return path if path.is_file() else None
+
     def save_pianoroll(self, job_id: str, payload: PianoRollPayload) -> Path:
         path = self.job_dir(job_id) / "pianoroll.json"
         path.write_text(payload.model_dump_json(indent=2), encoding="utf-8")

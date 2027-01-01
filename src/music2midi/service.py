@@ -61,6 +61,8 @@ class TranscriptionService:
         enabled_tracks: list[str] | None = None,
         tempo_mode: TempoMode | None = None,
         render_audit: bool = False,
+        export_intermediates: bool = False,
+        intermediates_dir: Path | None = None,
     ) -> TranscriptionResult:
         """Regenerate MIDI in < 1s from cached IR without rerunning ML models."""
         cache = self._cache()
@@ -72,6 +74,8 @@ class TranscriptionService:
             enabled_tracks=enabled_tracks,
             tempo_mode=tempo_mode,
             render_audit=render_audit,
+            export_intermediates=export_intermediates,
+            intermediates_dir=intermediates_dir,
         )
 
     def get_job(self, job_id: str) -> JobSummary:

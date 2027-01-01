@@ -61,8 +61,13 @@ music2midi transcribe input.flac -o output.mid --preset ultra --license-policy a
 # ソロ楽器バイパス
 music2midi transcribe piano.wav -o piano.mid --preset solo-piano
 
+# 中間出力（前処理WAV / 構造解析JSON / 分離ステム / 生採譜IR・MIDI / 理論補正前後MIDI）を書き出し
+music2midi transcribe input.wav -o output.mid --preset balanced --theory-steps all --save-intermediates
+music2midi transcribe input.wav -o output.mid --intermediates-dir ./debug_intermediates
+
 # IR キャッシュを使った高速再調整（< 1 秒、再推論なしで音楽理論補正の ON/OFF 聴き比べが可能）
 music2midi refine input.wav -o output_tight.mid --quantize 0.85 --theory-steps all --tracks piano,bass,drums
+music2midi refine input.wav -o output_tight.mid --theory-steps all --save-intermediates
 
 # フォルダ一括処理・キャッシュ管理
 music2midi batch ./audio_dir --out-dir ./midi_dir --theory-steps 1,2 --continue-on-error

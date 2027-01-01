@@ -70,6 +70,7 @@ class JobArtifacts(BaseModel):
     pianoroll_json_path: Path | None = None
     pianoroll_png_path: Path | None = None
     report_json_path: Path
+    intermediates_dir: Path | None = None
 
 
 class JobSummary(BaseModel):

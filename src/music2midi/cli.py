@@ -82,6 +82,8 @@ def _build_overrides(
     theory_step1: bool | None = None,
     theory_step2: bool | None = None,
     theory_step3: bool | None = None,
+    save_intermediates: bool = False,
+    intermediates_dir: Path | None = None,
 ) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if device is not None:
@@ -109,6 +111,10 @@ def _build_overrides(
         overrides.setdefault("output", {})["split_tracks"] = True
     if pianoroll_png:
         overrides.setdefault("output", {})["export_pianoroll_png"] = True
+    if save_intermediates or intermediates_dir is not None:
+        overrides.setdefault("output", {})["export_intermediates"] = True
+    if intermediates_dir is not None:
+        overrides.setdefault("output", {})["intermediates_dir"] = str(intermediates_dir)
     if cache_dir is not None:
         overrides.setdefault("cache", {})["cache_dir"] = str(cache_dir)
     return overrides
@@ -136,6 +142,8 @@ def _print_result_summary(result: Any) -> None:
         table.add_row("Audit WAV", str(result.artifacts.audit_wav_path))
     if result.artifacts.ab_mix_wav_path:
         table.add_row("A/B Mix WAV", str(result.artifacts.ab_mix_wav_path))
+    if result.artifacts.intermediates_dir:
+        table.add_row("Intermediates", str(result.artifacts.intermediates_dir))
     console.print(table)
 
     lic_table = Table(title="Models License Audit")
@@ -229,6 +237,20 @@ def transcribe(
         bool,
         typer.Option("--pianoroll-png", help="Also render piano-roll PNG image."),
     ] = False,
+    save_intermediates: Annotated[
+        bool,
+        typer.Option(
+            "--save-intermediates",
+            help="Export stage-by-stage intermediate artifacts (audio, IR JSON, comparison MIDIs).",
+        ),
+    ] = False,
+    intermediates_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--intermediates-dir",
+            help="Destination directory for intermediate artifacts (implies --save-intermediates).",
+        ),
+    ] = None,
     device: Annotated[str | None, typer.Option("--device", help="auto|cuda|mps|cpu")] = None,
     cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
 ) -> None:
@@ -248,6 +270,8 @@ def transcribe(
             theory_step1=theory_step1,
             theory_step2=theory_step2,
             theory_step3=theory_step3,
+            save_intermediates=save_intermediates,
+            intermediates_dir=intermediates_dir,
         )
         cfg = (
             PipelineConfig.from_yaml(config_file, overrides=overrides)
@@ -344,6 +368,20 @@ def refine(
         bool,
         typer.Option("--render-audit", help="Render FluidSynth audit WAV."),
     ] = False,
+    save_intermediates: Annotated[
+        bool,
+        typer.Option(
+            "--save-intermediates",
+            help="Export stage-by-stage intermediate artifacts (IR JSON, stems, comparison MIDIs).",
+        ),
+    ] = False,
+    intermediates_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--intermediates-dir",
+            help="Destination directory for intermediate artifacts (implies --save-intermediates).",
+        ),
+    ] = None,
     cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
 ) -> None:
     """Regenerate MIDI in < 1s from cached IR without re-running ML models."""
@@ -369,6 +407,8 @@ def refine(
             enabled_tracks=_parse_tracks(tracks),
             tempo_mode=tempo_mode,
             render_audit=render_audit,
+            export_intermediates=save_intermediates or intermediates_dir is not None,
+            intermediates_dir=intermediates_dir,
         )
         _print_result_summary(result)
     except Music2MidiError as exc:
@@ -392,6 +432,13 @@ def batch(
             help="Optional music-theory steps: none | all | comma-separated 1,2,3.",
         ),
     ] = None,
+    save_intermediates: Annotated[
+        bool,
+        typer.Option(
+            "--save-intermediates",
+            help="Export stage-by-stage intermediate artifacts per file under --out-dir.",
+        ),
+    ] = False,
     continue_on_error: Annotated[
         bool,
         typer.Option("--continue-on-error", help="Skip failing files and continue."),
@@ -423,6 +470,7 @@ def batch(
             cache_dir=cache_dir,
             device=None,
             theory_steps=theory_steps,
+            save_intermediates=save_intermediates,
         )
         cfg = PipelineConfig.from_preset(
             preset=preset,

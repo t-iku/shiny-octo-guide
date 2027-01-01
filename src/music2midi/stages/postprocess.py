@@ -70,6 +70,7 @@ class EnsemblePostProcessResult:
     tracks: list[ProcessedTrack]
     beat_grid: BeatGrid
     theory_diagnostics: TheoryDiagnostics
+    intermediate_tracks: dict[str, list[ProcessedTrack]] = field(default_factory=dict)
 
 
 def _filter_range_and_min_duration(
@@ -592,6 +593,39 @@ def _finalize_track_ticks(
     )
 
 
+def _snapshot_processed_tracks(
+    active_irs: list[TrackIR],
+    track_notes: dict[TrackKind, list[NoteEvent]],
+    track_controls: dict[TrackKind, list[ControlEvent]],
+    beat_grid: BeatGrid,
+    ppq: int,
+) -> list[ProcessedTrack]:
+    """Snapshot current second-space notes/controls into tick-aligned ProcessedTracks."""
+    mapper = TempoTickMapper(beat_grid.tempo_map, ppq=ppq)
+    snapshot: list[ProcessedTrack] = []
+    for ir in active_irs:
+        tname = ir.track_name
+        notes = track_notes.get(tname, [])
+        controls = track_controls.get(tname, [])
+        if not notes and not controls:
+            continue
+        pnotes: list[ProcessedNote] = []
+        for n in sorted(notes, key=lambda x: (x.onset_sec, x.pitch)):
+            on_tk = max(0, mapper.sec_to_tick(n.onset_sec))
+            off_tk = max(on_tk + 1, mapper.sec_to_tick(n.offset_sec))
+            pnotes.append(
+                ProcessedNote(note=n.model_copy(deep=True), onset_tick=on_tk, offset_tick=off_tk)
+            )
+        pctrls = [
+            ProcessedControl(
+                control=c.model_copy(deep=True), tick=max(0, mapper.sec_to_tick(c.time_sec))
+            )
+            for c in sorted(controls, key=lambda c: (c.time_sec, c.cc_number))
+        ]
+        snapshot.append(ProcessedTrack(track_ir=ir, notes=pnotes, controls=pctrls))
+    return snapshot
+
+
 def postprocess_ensemble(
     ordered_irs: list[TrackIR],
     beat_grid: BeatGrid,
@@ -599,11 +633,13 @@ def postprocess_ensemble(
     ppq: int = 480,
     stem_audios: dict[TrackKind, tuple[np.ndarray, int]] | None = None,
     default_sr: int = 44100,
+    capture_intermediates: bool = False,
 ) -> EnsemblePostProcessResult:
     """Execute Stage 5 across an ensemble of tracks with optional Step 1-3 theory refinement."""
     t_cfg = config.theory
     diag = TheoryDiagnostics(applied_steps=t_cfg.enabled_step_names)
     stems = stem_audios or {}
+    intermediates: dict[str, list[ProcessedTrack]] = {}
 
     track_notes: dict[TrackKind, list[NoteEvent]] = {}
     track_controls: dict[TrackKind, list[ControlEvent]] = {}
@@ -623,6 +659,11 @@ def postprocess_ensemble(
         track_notes[ir.track_name] = _preclean_track_notes(ir, config, s_audio, s_sr)
         track_controls[ir.track_name] = list(ir.controls)
 
+    if capture_intermediates:
+        intermediates["preclean"] = _snapshot_processed_tracks(
+            active_irs, track_notes, track_controls, beat_grid, ppq
+        )
+
     # Step 2: Instrument idiom & physical playing constraints (run before harmony voting)
     if t_cfg.step2_idiom:
         for ir in active_irs:
@@ -631,6 +672,10 @@ def postprocess_ensemble(
                 track_notes[tname] = _apply_step2_idiom_track(
                     track_notes[tname], tname, beat_grid, config, diag
                 )
+        if capture_intermediates:
+            intermediates["theory_step2"] = _snapshot_processed_tracks(
+                active_irs, track_notes, track_controls, beat_grid, ppq
+            )
 
     # Step 1: Hybrid Viterbi harmony, voice-leading pitch correction & chord-boundary bleed trim
     harmony_windows: list[HarmonyWindow] | None = None
@@ -664,6 +709,10 @@ def postprocess_ensemble(
             )
             track_notes[tname] = merge_fragments_and_trim_overlaps_sec(trimmed_notes, is_drum=False)
             track_controls[tname] = updated_ctrls
+        if capture_intermediates:
+            intermediates["theory_step1"] = _snapshot_processed_tracks(
+                active_irs, track_notes, track_controls, effective_grid, ppq
+            )
 
     # Step 3 (cross-track phase): Kick x Bass onset lock
     if t_cfg.step3_groove:
@@ -690,6 +739,7 @@ def postprocess_ensemble(
         tracks=processed_tracks,
         beat_grid=effective_grid,
         theory_diagnostics=diag,
+        intermediate_tracks=intermediates,
     )
 
 

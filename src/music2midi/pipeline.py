@@ -25,9 +25,11 @@ from music2midi.schemas.ir import BeatGrid, TempoMode, TrackIR, TrackKind
 from music2midi.schemas.report import TranscriptionReport
 from music2midi.stages.export import (
     build_pianoroll_payload,
+    export_intermediates,
     export_midi_files,
     render_audit_audio,
     render_pianoroll_png,
+    resolve_intermediates_dir,
 )
 from music2midi.stages.postprocess import ProcessedTrack, postprocess_ensemble
 from music2midi.stages.preprocess import preprocess_audio, shift_pitch_preserve_length
@@ -116,6 +118,10 @@ class Pipeline:
             if tempo_mode is not None
             else beat_grid
         )
+        stage2_grid = effective_grid
+        should_export_intermediates = bool(
+            output_config.export_intermediates or output_config.intermediates_dir is not None
+        )
 
         # Stage 5: Post-processing
         _emit(on_progress, job_id, "postprocess", 0.80, 0.0, "Post-processing notes...", t0)
@@ -145,6 +151,7 @@ class Pipeline:
             ppq=output_config.ppq,
             stem_audios=stem_audios,
             default_sr=manifest.sample_rate,
+            capture_intermediates=should_export_intermediates,
         )
         processed_tracks: list[ProcessedTrack] = ensemble_res.tracks
         effective_grid = ensemble_res.beat_grid
@@ -208,6 +215,24 @@ class Pipeline:
             )
             warnings.extend(audit_warnings)
 
+        intermediates_out: Path | None = None
+        if should_export_intermediates:
+            target_dir = resolve_intermediates_dir(output_midi, output_config.intermediates_dir)
+            intermediates_out = export_intermediates(
+                job_id=job_id,
+                output_midi=midi_path,
+                intermediates_dir=target_dir,
+                beat_grid=stage2_grid,
+                effective_beat_grid=effective_grid,
+                ordered_irs=ordered_irs,
+                stem_paths=stem_paths,
+                intermediate_tracks=ensemble_res.intermediate_tracks,
+                ppq=output_config.ppq,
+                poly_bend_policy=postprocess_config.poly_bend_policy,
+                preprocessed_wav_src=cache.get_preprocessed_wav_path(job_id),
+                vocal_f0_src=cache.get_vocal_f0_path(job_id),
+            )
+
         stage_timings["export"] = round(time.perf_counter() - t_s6, 4)
 
         note_counts: dict[str, int] = {
@@ -244,6 +269,7 @@ class Pipeline:
             pianoroll_json_path=pianoroll_json_path,
             pianoroll_png_path=pianoroll_png_path,
             report_json_path=report_path,
+            intermediates_dir=intermediates_out,
         )
         cache.save_artifacts(job_id, artifacts)
         _emit(on_progress, job_id, "completed", 1.0, 1.0, "Conversion completed.", t0)
@@ -339,6 +365,17 @@ class Pipeline:
 
                 prep_wav = cache.job_dir(job_id) / "preprocessed.wav"
                 sf.write(str(prep_wav), prep.stereo, prep.sample_rate, subtype="FLOAT")
+
+            if config.output.export_intermediates or config.output.intermediates_dir is not None:
+                import soundfile as sf
+
+                target_prep = (
+                    resolve_intermediates_dir(output_midi, config.output.intermediates_dir)
+                    / "01_preprocess"
+                    / "preprocessed.wav"
+                )
+                target_prep.parent.mkdir(parents=True, exist_ok=True)
+                sf.write(str(target_prep), prep.stereo, prep.sample_rate, subtype="FLOAT")
 
             _emit(on_progress, job_id, "preprocess", 0.15, 1.0, "Preprocessing complete.", t0)
 
@@ -554,6 +591,8 @@ class Pipeline:
         enabled_tracks: list[str] | None = None,
         tempo_mode: TempoMode | None = None,
         render_audit: bool = False,
+        export_intermediates: bool = False,
+        intermediates_dir: Path | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> TranscriptionResult:
         """Fast (< 1s) Stage 5-6 regeneration directly from cached IR without re-inference."""
@@ -569,7 +608,12 @@ class Pipeline:
         pp_cfg = postprocess_config or PostProcessConfig()
         # Skip heavy stem FLAC reload during refine unless caller requests audio recalibration;
         # raw notes already carry calibrated velocities from initial transcription.
-        out_cfg = OutputConfig(render_audit_wav=render_audit, export_pianoroll_json=True)
+        out_cfg = OutputConfig(
+            render_audit_wav=render_audit,
+            export_pianoroll_json=True,
+            export_intermediates=export_intermediates or intermediates_dir is not None,
+            intermediates_dir=intermediates_dir,
+        )
         return self._run_stage5_and_6(
             cache=cache,
             job_id=job_id,

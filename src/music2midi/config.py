@@ -192,6 +192,8 @@ class OutputConfig(BaseModel):
     soundfont_path: Path | None = None
     export_pianoroll_json: bool = True
     export_pianoroll_png: bool = False
+    export_intermediates: bool = False
+    intermediates_dir: Path | None = None
 
 
 class CacheConfig(BaseModel):

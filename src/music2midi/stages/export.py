@@ -15,9 +15,9 @@ import soundfile as sf
 
 from music2midi.config import OutputConfig
 from music2midi.registry import get_default_model_dir
-from music2midi.schemas.ir import BeatGrid
+from music2midi.schemas.ir import BeatGrid, TrackIR
 from music2midi.schemas.pianoroll import PianoRollNote, PianoRollPayload, PianoRollTrack
-from music2midi.stages.postprocess import ProcessedTrack
+from music2midi.stages.postprocess import ProcessedControl, ProcessedNote, ProcessedTrack
 from music2midi.utils.audio import load_audio_normalized
 from music2midi.utils.midi import TempoTickMapper, compute_bar_lines_sec, to_mido_key_signature
 
@@ -532,3 +532,146 @@ def render_audit_audio(
             ab_wav = None
 
     return audit_wav, ab_wav, warnings
+
+
+def resolve_intermediates_dir(
+    output_midi: Path,
+    explicit_dir: Path | None = None,
+) -> Path:
+    """Resolve destination directory for intermediate stage artifacts."""
+    if explicit_dir is not None:
+        return explicit_dir
+    return output_midi.parent / f"{output_midi.stem}_intermediates"
+
+
+def build_raw_processed_tracks(
+    track_irs: list[TrackIR],
+    beat_grid: BeatGrid,
+    ppq: int = 480,
+) -> list[ProcessedTrack]:
+    """Convert raw Stage 4 TrackIR events into tick-synchronized ProcessedTracks."""
+    mapper = TempoTickMapper(beat_grid.tempo_map, ppq=ppq)
+    out: list[ProcessedTrack] = []
+    for ir in track_irs:
+        if not ir.active or (not ir.notes and not ir.controls):
+            continue
+        pnotes: list[ProcessedNote] = []
+        for n in sorted(ir.notes, key=lambda x: (x.onset_sec, x.pitch)):
+            on_tk = max(0, mapper.sec_to_tick(n.onset_sec))
+            off_tk = max(on_tk + 1, mapper.sec_to_tick(n.offset_sec))
+            pnotes.append(ProcessedNote(note=n, onset_tick=on_tk, offset_tick=off_tk))
+        pctrls = [
+            ProcessedControl(control=c, tick=max(0, mapper.sec_to_tick(c.time_sec)))
+            for c in sorted(ir.controls, key=lambda c: (c.time_sec, c.cc_number))
+        ]
+        out.append(ProcessedTrack(track_ir=ir, notes=pnotes, controls=pctrls))
+    return out
+
+
+def export_intermediates(
+    *,
+    job_id: str,
+    output_midi: Path,
+    intermediates_dir: Path,
+    beat_grid: BeatGrid,
+    effective_beat_grid: BeatGrid,
+    ordered_irs: list[TrackIR],
+    stem_paths: dict[str, Path],
+    intermediate_tracks: dict[str, list[ProcessedTrack]],
+    ppq: int = 480,
+    poly_bend_policy: Literal["monophonic_only", "dominant_note", "off"] = "monophonic_only",
+    preprocessed_wav_src: Path | None = None,
+    vocal_f0_src: Path | None = None,
+) -> Path:
+    """Write stage-by-stage intermediate artifacts (audio, JSON IR, comparison MIDIs, manifest)."""
+    import json
+
+    intermediates_dir.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+
+    def _record(path: Path) -> None:
+        written.append(path.relative_to(intermediates_dir).as_posix())
+
+    # 01_preprocess
+    prep_dir = intermediates_dir / "01_preprocess"
+    prep_dst = prep_dir / "preprocessed.wav"
+    if preprocessed_wav_src is not None and preprocessed_wav_src.is_file():
+        prep_dir.mkdir(parents=True, exist_ok=True)
+        if preprocessed_wav_src.resolve() != prep_dst.resolve():
+            shutil.copy2(preprocessed_wav_src, prep_dst)
+        _record(prep_dst)
+    elif prep_dst.is_file():
+        _record(prep_dst)
+
+    # 02_structure
+    struct_dir = intermediates_dir / "02_structure"
+    struct_dir.mkdir(parents=True, exist_ok=True)
+    struct_path = struct_dir / "structure.json"
+    struct_path.write_text(beat_grid.model_dump_json(indent=2), encoding="utf-8")
+    _record(struct_path)
+
+    # 03_stems
+    if stem_paths:
+        stems_dir = intermediates_dir / "03_stems"
+        stems_dir.mkdir(parents=True, exist_ok=True)
+        for tr_name, src in sorted(stem_paths.items()):
+            if src.is_file():
+                dst = stems_dir / f"{tr_name}{src.suffix}"
+                if src.resolve() != dst.resolve():
+                    shutil.copy2(src, dst)
+                _record(dst)
+
+    # 04_raw_transcription
+    raw_dir = intermediates_dir / "04_raw_transcription"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for ir in ordered_irs:
+        ir_path = raw_dir / f"{ir.track_name}.json"
+        ir_path.write_text(ir.model_dump_json(indent=2), encoding="utf-8")
+        _record(ir_path)
+    if vocal_f0_src is not None and vocal_f0_src.is_file():
+        f0_dst = raw_dir / vocal_f0_src.name
+        if vocal_f0_src.resolve() != f0_dst.resolve():
+            shutil.copy2(vocal_f0_src, f0_dst)
+        _record(f0_dst)
+    raw_tracks = build_raw_processed_tracks(ordered_irs, beat_grid, ppq=ppq)
+    raw_midi_path = raw_dir / "raw.mid"
+    build_smf_midi(raw_tracks, beat_grid, ppq=ppq, poly_bend_policy=poly_bend_policy).save(
+        str(raw_midi_path)
+    )
+    _record(raw_midi_path)
+
+    # 05_postprocess
+    pp_dir = intermediates_dir / "05_postprocess"
+    pp_dir.mkdir(parents=True, exist_ok=True)
+    for snap_name in ("preclean", "theory_step2", "theory_step1"):
+        snap_tracks = intermediate_tracks.get(snap_name)
+        if snap_tracks is None:
+            continue
+        snap_grid = effective_beat_grid if snap_name == "theory_step1" else beat_grid
+        snap_path = pp_dir / f"{snap_name}.mid"
+        build_smf_midi(snap_tracks, snap_grid, ppq=ppq, poly_bend_policy=poly_bend_policy).save(
+            str(snap_path)
+        )
+        _record(snap_path)
+    if effective_beat_grid.chords != beat_grid.chords:
+        ref_struct_path = pp_dir / "refined_structure.json"
+        ref_struct_path.write_text(effective_beat_grid.model_dump_json(indent=2), encoding="utf-8")
+        _record(ref_struct_path)
+    if output_midi.is_file():
+        final_dst = pp_dir / "final.mid"
+        if output_midi.resolve() != final_dst.resolve():
+            shutil.copy2(output_midi, final_dst)
+        _record(final_dst)
+
+    manifest_path = intermediates_dir / "manifest.json"
+    manifest_payload = {
+        "job_id": job_id,
+        "output_midi": str(output_midi),
+        "intermediates_dir": str(intermediates_dir),
+        "files": sorted(written),
+    }
+    manifest_path.write_text(
+        json.dumps(manifest_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return intermediates_dir
+

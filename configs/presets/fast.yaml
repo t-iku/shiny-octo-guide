@@ -63,6 +63,8 @@ output:
   soundfont_path: null
   export_pianoroll_json: true
   export_pianoroll_png: false
+  export_intermediates: false
+  intermediates_dir: null
 
 cache:
   enabled: true
