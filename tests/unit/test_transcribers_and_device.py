@@ -234,3 +234,211 @@ def test_device_and_audio_filter_helpers() -> None:
     assert bandpass_filter(sig, sr, 100.0, 1000.0).shape == sig.shape
     assert lowpass_filter(sig, sr, 500.0).shape == sig.shape
     assert resample_audio(sig, sr, 16000).shape[0] > 0
+
+
+def test_basic_pitch_runner_reused_across_chunks_and_closed_once() -> None:
+    sr = 22050
+    t = np.arange(sr * 9, dtype=np.float32) / sr
+    audio_long = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    cases = [
+        (
+            "music2midi.stages.transcribe.poly.BasicPitchOnnxRunner",
+            BasicPitchPolyTranscriber(),
+            "guitar",
+        ),
+        ("music2midi.stages.transcribe.bass.BasicPitchOnnxRunner", BassTranscriber(), "bass"),
+        ("music2midi.stages.transcribe.vocal.BasicPitchOnnxRunner", VocalTranscriber(), "vocals"),
+    ]
+
+    def _make_spy(counter: dict[str, int]) -> type[object]:
+        class _SpyRunner:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                counter["init"] += 1
+
+            def transcribe_notes(self, *args: object, **kwargs: object) -> list[object]:
+                counter["transcribe"] += 1
+                return []
+
+            def close(self) -> None:
+                counter["close"] += 1
+
+        return _SpyRunner
+
+    for target, transcriber, track in cases:
+        counts = {"init": 0, "transcribe": 0, "close": 0}
+        with patch(target, _make_spy(counts)):
+            transcriber.transcribe(
+                audio_long,
+                sr=sr,
+                track_name=track,  # type: ignore[arg-type]
+                device="cpu",
+                window_sec=4.0,
+                overlap_sec=1.0,
+            )
+
+        assert counts["init"] == 1, f"{track}: expected 1 runner init, got {counts}"
+        assert counts["transcribe"] == 3, f"{track}: expected 3 chunk calls, got {counts}"
+        assert counts["close"] == 1, f"{track}: expected 1 runner close, got {counts}"
+
+
+def test_onnx_cuda_failure_warns_once_and_latches_cpu(tmp_path: Path, caplog: object) -> None:
+    import logging
+
+    import pytest
+
+    from music2midi.utils.device import reset_onnx_cuda_state
+
+    assert isinstance(caplog, pytest.LogCaptureFixture)
+    model_file = tmp_path / "nmp.onnx"
+    model_file.write_bytes(b"fake")
+
+    # Case A: InferenceSession silently falls back to CPUExecutionProvider
+    class _CpuOnlySession(_FakeOrtSession):
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+    fake_ort_silent = SimpleNamespace(
+        InferenceSession=lambda path, providers: _CpuOnlySession(),
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    try:
+        reset_onnx_cuda_state()
+        with (
+            caplog.at_level(logging.WARNING, logger="music2midi.utils.device"),
+            patch("importlib.import_module", return_value=fake_ort_silent),
+        ):
+            r1 = BasicPitchOnnxRunner(model_path=model_file, device="cuda")
+            r1._get_session()
+            r1.close()
+            assert get_onnx_providers("cuda") == ["CPUExecutionProvider"]
+            r2 = BasicPitchOnnxRunner(model_path=model_file, device="cuda")
+            r2._get_session()
+            r2.close()
+        cuda_warnings = [rec for rec in caplog.records if "CUDAExecutionProvider" in rec.message]
+        assert len(cuda_warnings) == 1
+    finally:
+        reset_onnx_cuda_state()
+
+    # Case B: InferenceSession raises on CUDA, retries on CPU, latches CPU
+    caplog.clear()
+    calls: list[list[str]] = []
+
+    def _raise_on_cuda(path: str, providers: list[str]) -> _FakeOrtSession:
+        calls.append(list(providers))
+        if "CUDAExecutionProvider" in providers:
+            raise RuntimeError("libcublasLt.so.13: cannot open shared object file")
+        return _FakeOrtSession()
+
+    fake_ort_err = SimpleNamespace(
+        InferenceSession=_raise_on_cuda,
+        get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+    )
+    try:
+        reset_onnx_cuda_state()
+        with (
+            caplog.at_level(logging.WARNING, logger="music2midi.utils.device"),
+            patch("importlib.import_module", return_value=fake_ort_err),
+        ):
+            r1 = BasicPitchOnnxRunner(model_path=model_file, device="cuda")
+            r1._get_session()
+            r1.close()
+            assert get_onnx_providers("cuda") == ["CPUExecutionProvider"]
+            r2 = BasicPitchOnnxRunner(model_path=model_file, device="cuda")
+            r2._get_session()
+            r2.close()
+        assert calls == [
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            ["CPUExecutionProvider"],
+            ["CPUExecutionProvider"],
+        ]
+        cuda_warnings = [rec for rec in caplog.records if "libcublasLt.so.13" in rec.message]
+        assert len(cuda_warnings) == 1
+    finally:
+        reset_onnx_cuda_state()
+
+
+def test_minimal_onnx_identity_model_and_cuda_probe() -> None:
+    import onnxruntime as ort
+
+    from music2midi.utils.device import (
+        _build_minimal_onnx_identity_model,
+        probe_onnx_cuda_provider,
+        reset_onnx_cuda_state,
+    )
+
+    model_bytes = _build_minimal_onnx_identity_model()
+    sess = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+    (out,) = sess.run(None, {"x": np.array([2.5], dtype=np.float32)})
+    assert np.allclose(out, np.array([2.5], dtype=np.float32))
+
+    try:
+        reset_onnx_cuda_state()
+        fake_ok = SimpleNamespace(
+            get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            InferenceSession=lambda b, providers: SimpleNamespace(
+                get_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            ),
+        )
+        with patch("importlib.import_module", return_value=fake_ok):
+            ok, msg = probe_onnx_cuda_provider()
+        assert ok is True and "CUDAExecutionProvider OK" in msg
+
+        reset_onnx_cuda_state()
+        fake_fb = SimpleNamespace(
+            get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            InferenceSession=lambda b, providers: SimpleNamespace(
+                get_providers=lambda: ["CPUExecutionProvider"]
+            ),
+        )
+        with patch("importlib.import_module", return_value=fake_fb):
+            ok2, msg2 = probe_onnx_cuda_provider()
+        assert ok2 is False and "failed to load" in msg2
+    finally:
+        reset_onnx_cuda_state()
+
+
+def test_cli_doctor_reports_pytorch_onnx_audio_separator_and_env(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    import importlib.util as real_util
+
+    from typer.testing import CliRunner
+
+    from music2midi.cli import app
+
+    monkeypatch.setenv("COLUMNS", "200")  # type: ignore[attr-defined]
+    monkeypatch.setenv("MUSIC2MIDI_MODEL_DIR", str(tmp_path / "models"))  # type: ignore[attr-defined]
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "torch"))  # type: ignore[attr-defined]
+    orig_find_spec = real_util.find_spec
+
+    def _fake_find_spec(name: str, package: str | None = None) -> object:
+        if name == "audio_separator":
+            return SimpleNamespace(name="audio_separator")
+        return orig_find_spec(name, package)
+
+    runner = CliRunner()
+    with (
+        patch("music2midi.cli.importlib.util.find_spec", side_effect=_fake_find_spec),
+        patch(
+            "music2midi.cli._check_audio_separator_model_support",
+            return_value=("0.30.2", False),
+        ),
+    ):
+        res_warn = runner.invoke(app, ["doctor", "--cache-dir", str(tmp_path / "cache")])
+    assert res_warn.exit_code == 0, res_warn.output
+    assert "PyTorch / CUDA" in res_warn.output
+    assert "ONNX Runtime" in res_warn.output
+    assert "v0.30.2" in res_warn.output and "unsupported" in res_warn.output
+    assert "TORCH_HOME" in res_warn.output and str(tmp_path / "torch") in res_warn.output
+
+    with (
+        patch("music2midi.cli.importlib.util.find_spec", side_effect=_fake_find_spec),
+        patch(
+            "music2midi.cli._check_audio_separator_model_support",
+            return_value=("0.49.2", True),
+        ),
+    ):
+        res_ok = runner.invoke(app, ["doctor", "--cache-dir", str(tmp_path / "cache")])
+    assert res_ok.exit_code == 0, res_ok.output
+    assert "v0.49.2" in res_ok.output and "supported" in res_ok.output

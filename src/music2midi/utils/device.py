@@ -122,6 +122,103 @@ def get_memory_profile(device: str) -> MemoryProfile:
     )
 
 
+_onnx_cuda_failed: bool = False
+_onnx_cuda_warning_emitted: bool = False
+_onnx_dlls_preloaded: bool = False
+
+
+def reset_onnx_cuda_state() -> None:
+    """Reset process-wide ONNX CUDA latch and preload flags (primarily for tests)."""
+    global _onnx_cuda_failed, _onnx_cuda_warning_emitted, _onnx_dlls_preloaded
+    _onnx_cuda_failed = False
+    _onnx_cuda_warning_emitted = False
+    _onnx_dlls_preloaded = False
+
+
+def preload_onnx_cuda_dlls(ort: Any | None = None) -> None:
+    """Preload PyTorch CUDA/cuDNN libraries once before creating a CUDA ONNX session."""
+    global _onnx_dlls_preloaded
+    if _onnx_dlls_preloaded:
+        return
+    _onnx_dlls_preloaded = True
+    _import_torch()
+    if ort is None:
+        try:
+            ort = importlib.import_module("onnxruntime")
+        except Exception:
+            return
+    preload_fn = getattr(ort, "preload_dlls", None)
+    if callable(preload_fn):
+        try:
+            preload_fn()
+        except Exception as exc:
+            logger.debug("onnxruntime.preload_dlls() skipped: %s", exc)
+
+
+def mark_onnx_cuda_failed(reason: str | None = None) -> None:
+    """Latch ONNX Runtime to CPU for this process and log a single actionable warning."""
+    global _onnx_cuda_failed, _onnx_cuda_warning_emitted
+    _onnx_cuda_failed = True
+    if _onnx_cuda_warning_emitted:
+        return
+    _onnx_cuda_warning_emitted = True
+    detail = f" ({reason})" if reason else ""
+    logger.warning(
+        "ONNX Runtime CUDAExecutionProvider unavailable%s; falling back to CPUExecutionProvider "
+        "for the rest of this process. For CUDA 12.x (e.g. PyTorch cu128), install "
+        "'onnxruntime-gpu>=1.21,<1.27'.",
+        detail,
+    )
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    v = value
+    while True:
+        byte = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _pb_bytes(field_num: int, payload: bytes) -> bytes:
+    tag = (field_num << 3) | 2
+    return _pb_varint(tag) + _pb_varint(len(payload)) + payload
+
+
+def _pb_value_info(name: str) -> bytes:
+    dim = _pb_varint((1 << 3) | 0) + _pb_varint(1)  # dim_value = 1
+    shape = _pb_bytes(1, dim)
+    tensor_type = _pb_varint((1 << 3) | 0) + _pb_varint(1) + _pb_bytes(2, shape)  # elem_type=FLOAT
+    type_proto = _pb_bytes(1, tensor_type)
+    return _pb_bytes(1, name.encode("ascii")) + _pb_bytes(2, type_proto)
+
+
+def _build_minimal_onnx_identity_model() -> bytes:
+    """Build a minimal valid ONNX IR v7 (opset 13) Identity graph in pure Python."""
+    node = (
+        _pb_bytes(1, b"x")
+        + _pb_bytes(2, b"y")
+        + _pb_bytes(4, b"Identity")
+    )
+    graph = (
+        _pb_bytes(1, node)
+        + _pb_bytes(2, b"probe")
+        + _pb_bytes(11, _pb_value_info("x"))
+        + _pb_bytes(12, _pb_value_info("y"))
+    )
+    opset = _pb_varint((2 << 3) | 0) + _pb_varint(13)  # version = 13
+    return (
+        _pb_varint((1 << 3) | 0)
+        + _pb_varint(7)  # ir_version = 7
+        + _pb_bytes(7, graph)
+        + _pb_bytes(8, opset)
+    )
+
+
 def get_onnx_providers(device: str) -> list[str]:
     """Return ordered ONNX Runtime execution providers matching the target device."""
     try:
@@ -131,13 +228,50 @@ def get_onnx_providers(device: str) -> list[str]:
         return ["CPUExecutionProvider"]
 
     providers: list[str] = []
-    if device.startswith("cuda") and "CUDAExecutionProvider" in available:
+    if device.startswith("cuda") and "CUDAExecutionProvider" in available and not _onnx_cuda_failed:
         providers.append("CUDAExecutionProvider")
     if device == "mps" and "CoreMLExecutionProvider" in available:
         providers.append("CoreMLExecutionProvider")
     if "CPUExecutionProvider" in available or not providers:
         providers.append("CPUExecutionProvider")
     return providers
+
+
+def probe_onnx_cuda_provider() -> tuple[bool, str]:
+    """Verify ONNX Runtime can actually initialize a CUDAExecutionProvider session."""
+    try:
+        ort = importlib.import_module("onnxruntime")
+    except Exception:
+        return False, "onnxruntime not installed"
+
+    try:
+        available = list(ort.get_available_providers())
+    except Exception as exc:
+        return False, f"Failed to query ONNX Runtime providers: {exc}"
+
+    if "CUDAExecutionProvider" not in available:
+        return (
+            False,
+            f"CUDAExecutionProvider not built in (available: {', '.join(available)})",
+        )
+
+    preload_onnx_cuda_dlls(ort)
+    try:
+        session = ort.InferenceSession(
+            _build_minimal_onnx_identity_model(),
+            providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        )
+        get_providers_fn = getattr(session, "get_providers", None)
+        active = list(get_providers_fn()) if callable(get_providers_fn) else []
+        if "CUDAExecutionProvider" in active:
+            return True, "CUDAExecutionProvider OK"
+        return (
+            False,
+            "CUDAExecutionProvider failed to load "
+            f"(active: {', '.join(active) or 'none'}; check CUDA/onnxruntime-gpu compatibility)",
+        )
+    except Exception as exc:
+        return False, f"CUDAExecutionProvider load error: {exc}"
 
 
 @contextmanager

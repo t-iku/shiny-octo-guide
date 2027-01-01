@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = { text = "MIT" }
 dependencies = [
-    "numpy>=1.26,<3.0",
+    "numpy>=1.26,<2.6",
     "scipy>=1.12",
     "librosa>=0.10.2",
     "soundfile>=0.12.1",
@@ -32,7 +32,7 @@ music2midi = "music2midi.cli:app"
 cpu = [
     "onnxruntime>=1.18",
     "demucs>=4.0.1",
-    "audio-separator[cpu]>=0.25,<0.31",
+    "audio-separator[cpu]>=0.49.2",
     "beat-this @ git+https://github.com/CPJKU/beat_this.git@b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c",
     "transkun>=2.0.1",
     "basic-pitch>=0.4.0; python_version < '3.12'",
@@ -40,9 +40,9 @@ cpu = [
 ]
 # Google Colab GPU 向け（プリインストール済み torch/torchaudio を活かす）
 colab = [
-    "onnxruntime-gpu>=1.18",
+    "onnxruntime-gpu>=1.21,<1.27",
     "demucs>=4.0.1",
-    "audio-separator[gpu]>=0.25,<0.31",
+    "audio-separator[gpu]>=0.49.2",
     "beat-this @ git+https://github.com/CPJKU/beat_this.git@b95c8ab0c58c2d9fcfd40508ae8dffbc05ac4f5c",
     "transkun>=2.0.1",
     "basic-pitch>=0.4.0; python_version < '3.12'",

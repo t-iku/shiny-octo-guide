@@ -163,7 +163,22 @@ def test_colab_notebook_json_and_python_syntax() -> None:
     assert data["nbformat"] >= 4
     code_cells = [c for c in data["cells"] if c["cell_type"] == "code"]
     assert len(code_cells) >= 5
+    install_idx: int | None = None
+    env_idx: int | None = None
+    all_src_parts: list[str] = []
     for idx, cell in enumerate(code_cells):
+        assert cell.get("outputs", []) == [], f"cell_{idx} contains stale outputs"
         src = "".join(cell["source"])
+        all_src_parts.append(src)
+        assert "numpy>=1.26,<2" not in src, "Obsolete numpy<2 pin should be removed"
+        if "music2midi[colab,audit]" in src and install_idx is None:
+            install_idx = idx
+        if "MUSIC2MIDI_MODEL_DIR" in src and env_idx is None:
+            env_idx = idx
         cleaned = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith(("!", "%")))
         ast.parse(cleaned, filename=f"cell_{idx}.py")
+    full_src = "\n".join(all_src_parts)
+    assert install_idx is not None and env_idx is not None and install_idx < env_idx
+    assert "TORCH_HOME" in full_src
+    assert "MUSIC2MIDI_MODEL_DIR" in full_src
+    assert "AUDIO_SEPARATOR_MODEL_DIR" in full_src

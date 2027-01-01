@@ -115,6 +115,25 @@ class BassTranscriber(BaseTranscriber):
         self.energy_ratio_threshold = energy_ratio_threshold
         self._model_dir = model_dir
         self._runner = runner
+        self._owned_runner: BasicPitchOnnxRunner | None = None
+        self._owned_runner_device: str | None = None
+
+    def _get_runner(self, device: str) -> BasicPitchOnnxRunner:
+        if self._runner is not None:
+            return self._runner
+        if self._owned_runner is not None and self._owned_runner_device == device:
+            return self._owned_runner
+        if self._owned_runner is not None:
+            self._owned_runner.close()
+        self._owned_runner = BasicPitchOnnxRunner(device=device, model_dir=self._model_dir)
+        self._owned_runner_device = device
+        return self._owned_runner
+
+    def close(self) -> None:
+        if self._owned_runner is not None:
+            self._owned_runner.close()
+            self._owned_runner = None
+            self._owned_runner_device = None
 
     def transcribe_chunk(
         self,
@@ -125,22 +144,18 @@ class BassTranscriber(BaseTranscriber):
     ) -> TranscriptionOutput:
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
         filtered = bandpass_filter(mono, sr, low_hz=30.0, high_hz=600.0, order=4)
-        runner = self._runner or BasicPitchOnnxRunner(device=device, model_dir=self._model_dir)
-        try:
-            raw_notes = runner.transcribe_notes(
-                audio=filtered,
-                sr=sr,
-                track_name="bass",
-                onset_thresh=0.45,
-                frame_thresh=0.30,
-                min_note_len_ms=50.0,
-                pitch_range=(BASS_MIN_MIDI, BASS_MAX_MIDI),
-                include_pitch_bends=True,
-                source_model=self.model_id,
-            )
-        finally:
-            if self._runner is None:
-                runner.close()
+        runner = self._get_runner(device)
+        raw_notes = runner.transcribe_notes(
+            audio=filtered,
+            sr=sr,
+            track_name="bass",
+            onset_thresh=0.45,
+            frame_thresh=0.30,
+            min_note_len_ms=50.0,
+            pitch_range=(BASS_MIN_MIDI, BASS_MAX_MIDI),
+            include_pitch_bends=True,
+            source_model=self.model_id,
+        )
 
         octave_fixed = correct_bass_octaves(
             raw_notes,

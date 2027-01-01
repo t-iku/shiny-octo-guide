@@ -12,7 +12,7 @@ import numpy as np
 
 from music2midi.cache import JobCacheStore, JobManifest, compute_file_sha256
 from music2midi.config import PipelineConfig, PostProcessConfig
-from music2midi.exceptions import JobCancelledError
+from music2midi.exceptions import ConfigurationError, JobCancelledError
 from music2midi.registry import ModelRegistry, ResolvedPlan, compute_upstream_hash
 from music2midi.schemas.events import (
     CancellationToken,
@@ -22,7 +22,7 @@ from music2midi.schemas.events import (
     TranscriptionResult,
 )
 from music2midi.schemas.ir import BeatGrid, TempoMode, TrackIR, TrackKind
-from music2midi.schemas.report import TranscriptionReport
+from music2midi.schemas.report import ModelLicenseAudit, TranscriptionReport
 from music2midi.stages.export import (
     build_pianoroll_payload,
     export_intermediates,
@@ -74,6 +74,62 @@ def _emit(
 def _median_bpm(beat_grid: BeatGrid) -> float:
     bpms = [seg.bpm for seg in beat_grid.tempo_map]
     return float(np.median(bpms)) if bpms else 120.0
+
+
+def _apply_runtime_audit_fallbacks(
+    audits: list[ModelLicenseAudit],
+    fallbacks: dict[str, tuple[str, str]],
+    registry: ModelRegistry,
+) -> list[ModelLicenseAudit]:
+    """Update models_audit entries with actual fallback models triggered at runtime."""
+    if not fallbacks:
+        return audits
+    updated: list[ModelLicenseAudit] = []
+    for entry in audits:
+        if entry.role not in fallbacks:
+            updated.append(entry)
+            continue
+        eff_model_id, reason = fallbacks[entry.role]
+        combined_reason = f"{entry.fallback_reason}; {reason}" if entry.fallback_reason else reason
+        if eff_model_id == "spectral_fallback":
+            updated.append(
+                entry.model_copy(
+                    update={
+                        "resolved_model_id": "spectral_fallback",
+                        "fallback_reason": combined_reason,
+                        "code_license": "MIT",
+                        "weights_license": "N/A (DSP)",
+                        "commercial_safe": True,
+                        "license_notes": "Lightweight HPSS/band DSP fallback separator.",
+                    }
+                )
+            )
+            continue
+        try:
+            spec = registry.get(eff_model_id)
+        except ConfigurationError:
+            updated.append(
+                entry.model_copy(
+                    update={
+                        "resolved_model_id": eff_model_id,
+                        "fallback_reason": combined_reason,
+                    }
+                )
+            )
+        else:
+            updated.append(
+                entry.model_copy(
+                    update={
+                        "resolved_model_id": spec.model_id,
+                        "fallback_reason": combined_reason,
+                        "code_license": spec.code_license,
+                        "weights_license": spec.weights_license,
+                        "commercial_safe": spec.commercial_safe,
+                        "license_notes": spec.license_notes,
+                    }
+                )
+            )
+    return updated
 
 
 class Pipeline:
@@ -420,6 +476,12 @@ class Pipeline:
                 separator_override=self._separator_override,
             )
             warnings.extend(sep_res.warnings)
+            if sep_res.runtime_fallbacks:
+                manifest.models_audit = _apply_runtime_audit_fallbacks(
+                    manifest.models_audit,
+                    sep_res.runtime_fallbacks,
+                    self.registry,
+                )
 
             for tr_name, stem_data in sep_res.stems.items():
                 if stem_data.active:
@@ -532,6 +594,13 @@ class Pipeline:
                     on_chunk_progress=_chunk_cb,
                 )
                 warnings.extend(tr_warnings)
+                if ir.fallback_used:
+                    fb_reason = tr_warnings[-1] if tr_warnings else "runtime fallback"
+                    manifest.models_audit = _apply_runtime_audit_fallbacks(
+                        manifest.models_audit,
+                        {f"transcribe:{tr_name}": (ir.source_model, fb_reason)},
+                        self.registry,
+                    )
                 track_irs[tr_name] = ir
                 cache.save_track_ir(job_id, ir)
                 if tr_name == "vocals" and vocal_f0 is not None:

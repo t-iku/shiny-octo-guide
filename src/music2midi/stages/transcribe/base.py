@@ -144,6 +144,10 @@ class BaseTranscriber(ABC):
     ) -> TranscriptionOutput:
         """Transcribe a single audio chunk (N, 2) or (N,) float32."""
 
+    def close(self) -> None:
+        """Release any cached inference sessions."""
+        return None
+
     def transcribe(
         self,
         audio: np.ndarray,
@@ -160,76 +164,79 @@ class BaseTranscriber(ABC):
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
 
-        if duration_sec <= window_sec or overlap_sec <= 0.0 or window_sec <= overlap_sec:
-            out = self.transcribe_chunk(audio, sr, track_name, device=device)
-            if on_chunk_progress is not None:
-                on_chunk_progress(1.0)
-            return out
+        try:
+            if duration_sec <= window_sec or overlap_sec <= 0.0 or window_sec <= overlap_sec:
+                out = self.transcribe_chunk(audio, sr, track_name, device=device)
+                if on_chunk_progress is not None:
+                    on_chunk_progress(1.0)
+                return out
 
-        step_sec = window_sec - overlap_sec
-        step_samples = max(1, int(round(step_sec * sr)))
-        win_samples = max(1, int(round(window_sec * sr)))
-        total_samples = audio.shape[0]
+            step_sec = window_sec - overlap_sec
+            step_samples = max(1, int(round(step_sec * sr)))
+            win_samples = max(1, int(round(window_sec * sr)))
+            total_samples = audio.shape[0]
 
-        chunks: list[tuple[float, float, list[NoteEvent], list[ControlEvent]]] = []
-        warnings: list[str] = []
-        vocal_f0_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        starts = list(range(0, total_samples, step_samples))
+            chunks: list[tuple[float, float, list[NoteEvent], list[ControlEvent]]] = []
+            warnings: list[str] = []
+            vocal_f0_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            starts = list(range(0, total_samples, step_samples))
 
-        for ci, start_idx in enumerate(starts):
-            if cancel_token is not None:
-                cancel_token.raise_if_cancelled()
-            end_idx = min(total_samples, start_idx + win_samples)
-            offset_sec = float(start_idx) / float(sr)
-            c_end_sec = float(end_idx) / float(sr)
-            sub_audio = audio[start_idx:end_idx]
+            for ci, start_idx in enumerate(starts):
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                end_idx = min(total_samples, start_idx + win_samples)
+                offset_sec = float(start_idx) / float(sr)
+                c_end_sec = float(end_idx) / float(sr)
+                sub_audio = audio[start_idx:end_idx]
 
-            chunk_out = self.transcribe_chunk(sub_audio, sr, track_name, device=device)
-            warnings.extend(chunk_out.warnings)
+                chunk_out = self.transcribe_chunk(sub_audio, sr, track_name, device=device)
+                warnings.extend(chunk_out.warnings)
 
-            shifted_notes = [
-                n.model_copy(
-                    update={
-                        "onset_sec": n.onset_sec + offset_sec,
-                        "offset_sec": n.offset_sec + offset_sec,
-                    }
-                )
-                for n in chunk_out.notes
-            ]
-            shifted_cc = [
-                c.model_copy(update={"time_sec": c.time_sec + offset_sec})
-                for c in chunk_out.controls
-            ]
-            chunks.append((offset_sec, c_end_sec, shifted_notes, shifted_cc))
+                shifted_notes = [
+                    n.model_copy(
+                        update={
+                            "onset_sec": n.onset_sec + offset_sec,
+                            "offset_sec": n.offset_sec + offset_sec,
+                        }
+                    )
+                    for n in chunk_out.notes
+                ]
+                shifted_cc = [
+                    c.model_copy(update={"time_sec": c.time_sec + offset_sec})
+                    for c in chunk_out.controls
+                ]
+                chunks.append((offset_sec, c_end_sec, shifted_notes, shifted_cc))
 
-            if chunk_out.vocal_f0 is not None:
-                t_arr, f0_arr, vp_arr = chunk_out.vocal_f0
-                vocal_f0_parts.append((t_arr + offset_sec, f0_arr, vp_arr))
+                if chunk_out.vocal_f0 is not None:
+                    t_arr, f0_arr, vp_arr = chunk_out.vocal_f0
+                    vocal_f0_parts.append((t_arr + offset_sec, f0_arr, vp_arr))
 
-            if on_chunk_progress is not None:
-                on_chunk_progress(float(ci + 1) / float(len(starts)))
+                if on_chunk_progress is not None:
+                    on_chunk_progress(float(ci + 1) / float(len(starts)))
 
-            if end_idx >= total_samples:
-                break
+                if end_idx >= total_samples:
+                    break
 
-        is_drum = TRACK_MIDI_SPECS[track_name].is_drum
-        notes, controls = stitch_chunk_outputs(chunks, is_drum=is_drum)
+            is_drum = TRACK_MIDI_SPECS[track_name].is_drum
+            notes, controls = stitch_chunk_outputs(chunks, is_drum=is_drum)
 
-        merged_f0: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
-        if vocal_f0_parts:
-            all_t = np.concatenate([p[0] for p in vocal_f0_parts])
-            all_f0 = np.concatenate([p[1] for p in vocal_f0_parts])
-            all_vp = np.concatenate([p[2] for p in vocal_f0_parts])
-            order = np.argsort(all_t)
-            merged_f0 = (all_t[order], all_f0[order], all_vp[order])
+            merged_f0: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+            if vocal_f0_parts:
+                all_t = np.concatenate([p[0] for p in vocal_f0_parts])
+                all_f0 = np.concatenate([p[1] for p in vocal_f0_parts])
+                all_vp = np.concatenate([p[2] for p in vocal_f0_parts])
+                order = np.argsort(all_t)
+                merged_f0 = (all_t[order], all_f0[order], all_vp[order])
 
-        return TranscriptionOutput(
-            notes=notes,
-            controls=controls,
-            source_model=self.model_id,
-            vocal_f0=merged_f0,
-            warnings=warnings,
-        )
+            return TranscriptionOutput(
+                notes=notes,
+                controls=controls,
+                source_model=self.model_id,
+                vocal_f0=merged_f0,
+                warnings=warnings,
+            )
+        finally:
+            self.close()
 
 
 def transcribe_track_with_fallback(

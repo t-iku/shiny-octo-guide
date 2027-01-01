@@ -16,7 +16,11 @@ from music2midi.exceptions import ModelLoadError
 from music2midi.registry import ModelRegistry, get_default_model_dir
 from music2midi.schemas.ir import NoteEvent, PitchBendPoint, TrackKind
 from music2midi.utils.audio import resample_audio
-from music2midi.utils.device import get_onnx_providers
+from music2midi.utils.device import (
+    get_onnx_providers,
+    mark_onnx_cuda_failed,
+    preload_onnx_cuda_dlls,
+)
 from music2midi.utils.midi import TRACK_MIDI_SPECS
 
 logger = logging.getLogger(__name__)
@@ -278,8 +282,24 @@ class BasicPitchOnnxRunner:
             return self._session
         ort = importlib.import_module("onnxruntime")
         path = self._model_path or resolve_basic_pitch_onnx_path(self._model_dir)
+        if self._device.startswith("cuda"):
+            preload_onnx_cuda_dlls(ort)
         providers = get_onnx_providers(self._device)
-        self._session = ort.InferenceSession(str(path), providers=providers)
+        wants_cuda = "CUDAExecutionProvider" in providers
+        try:
+            session = ort.InferenceSession(str(path), providers=providers)
+        except Exception as exc:
+            if not wants_cuda:
+                raise
+            mark_onnx_cuda_failed(str(exc))
+            session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        else:
+            if wants_cuda:
+                get_providers_fn = getattr(session, "get_providers", None)
+                active = list(get_providers_fn()) if callable(get_providers_fn) else []
+                if active and "CUDAExecutionProvider" not in active:
+                    mark_onnx_cuda_failed(f"fell back to {', '.join(active)}")
+        self._session = session
         return self._session
 
     def close(self) -> None:

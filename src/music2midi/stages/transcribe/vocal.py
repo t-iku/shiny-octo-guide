@@ -184,6 +184,25 @@ class VocalTranscriber(BaseTranscriber):
         self.include_pitch_bends = include_pitch_bends
         self._model_dir = model_dir
         self._runner = runner
+        self._owned_runner: BasicPitchOnnxRunner | None = None
+        self._owned_runner_device: str | None = None
+
+    def _get_runner(self, device: str) -> BasicPitchOnnxRunner:
+        if self._runner is not None:
+            return self._runner
+        if self._owned_runner is not None and self._owned_runner_device == device:
+            return self._owned_runner
+        if self._owned_runner is not None:
+            self._owned_runner.close()
+        self._owned_runner = BasicPitchOnnxRunner(device=device, model_dir=self._model_dir)
+        self._owned_runner_device = device
+        return self._owned_runner
+
+    def close(self) -> None:
+        if self._owned_runner is not None:
+            self._owned_runner.close()
+            self._owned_runner = None
+            self._owned_runner_device = None
 
     def transcribe_chunk(
         self,
@@ -196,7 +215,7 @@ class VocalTranscriber(BaseTranscriber):
         warnings: list[str] = []
         notes: list[NoteEvent] = []
 
-        runner = self._runner or BasicPitchOnnxRunner(device=device, model_dir=self._model_dir)
+        runner = self._get_runner(device)
         try:
             notes = runner.transcribe_notes(
                 audio=mono,
@@ -211,9 +230,6 @@ class VocalTranscriber(BaseTranscriber):
             )
         except Exception as exc:
             warnings.append(f"Basic Pitch vocal pass failed ({exc}); using pyin note segmentation.")
-        finally:
-            if self._runner is None:
-                runner.close()
 
         times_sec, f0_hz, voiced_prob = extract_pyin_f0(mono, sr, hop_ms=10.0)
         if not notes and times_sec.size > 0:

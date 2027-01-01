@@ -16,7 +16,7 @@ import soundfile as sf
 
 from music2midi.config import SeparationConfig
 from music2midi.exceptions import JobCancelledError
-from music2midi.registry import ResolvedPlan
+from music2midi.registry import ResolvedPlan, get_default_model_dir
 from music2midi.schemas.events import CancellationToken
 from music2midi.schemas.ir import TrackKind
 from music2midi.utils.audio import (
@@ -49,6 +49,7 @@ class SeparationResult:
 
     stems: dict[TrackKind, StemData]
     warnings: list[str] = field(default_factory=list)
+    runtime_fallbacks: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def _match_length(audio: np.ndarray, target_len: int) -> np.ndarray:
@@ -182,12 +183,13 @@ class AudioSeparatorAdapter(BaseSeparator):
             out_dir.mkdir()
             sf.write(str(in_wav), stereo, sr, subtype="FLOAT")
 
+            resolved_model_dir = get_default_model_dir(self._model_dir)
+            resolved_model_dir.mkdir(parents=True, exist_ok=True)
             kwargs: dict[str, object] = {
                 "output_dir": str(out_dir),
                 "output_format": "WAV",
+                "model_file_dir": str(resolved_model_dir),
             }
-            if self._model_dir is not None:
-                kwargs["model_file_dir"] = str(self._model_dir)
             separator = sep_mod.Separator(**kwargs)
             separator.load_model(model_filename=filename)
             output_files = separator.separate(str(in_wav))
@@ -228,7 +230,9 @@ class AudioSeparatorAdapter(BaseSeparator):
         with gpu_stage_scope(device):
             raw = self._run_audio_separator(stereo, sr, self._filename_for_model("uvr_dereverb"))
         for label, audio in raw.items():
-            if "no reverb" in label or "noreverb" in label or "dry" in label:
+            if any(
+                tok in label for tok in ("no reverb", "no_reverb", "noreverb", "dry")
+            ):
                 return audio
         return stereo
 
@@ -297,12 +301,13 @@ def _select_separator(
             importlib.import_module("audio_separator.separator")
             return AudioSeparatorAdapter(model_dir=model_dir), model_id, warnings
         except Exception as exc:
+            fallback_id = "htdemucs_ft" if model_id == "mel_band_roformer" else "htdemucs_6s"
             logger.warning(
-                "audio-separator unavailable for '%s' (%s); falling back to htdemucs_6s.",
+                "audio-separator unavailable for '%s' (%s); falling back to %s.",
                 model_id,
                 exc,
+                fallback_id,
             )
-            fallback_id = "htdemucs_ft" if model_id == "mel_band_roformer" else "htdemucs_6s"
             warnings.append(
                 f"audio-separator unavailable for '{model_id}'; fell back to '{fallback_id}'."
             )
@@ -324,6 +329,98 @@ def _select_separator(
         return SpectralFallbackSeparator(), model_id, warnings
 
 
+def _htdemucs_fallback_id_for(model_id: str, role: str) -> str:
+    if role == "separation_vocal_first" or model_id == "mel_band_roformer":
+        return "htdemucs_ft"
+    return "htdemucs_6s"
+
+
+def _run_separation_with_fallback(
+    *,
+    audio: np.ndarray,
+    sr: int,
+    model_id: str,
+    role: str,
+    pass_label: str,
+    device: str,
+    model_dir: Path | None,
+    separator_override: BaseSeparator | None,
+    cancel_token: CancellationToken | None,
+) -> tuple[dict[TrackKind, np.ndarray], list[str], tuple[str, str] | None]:
+    """Run separation with two-stage fallback: RoFormer -> HTDemucs -> SpectralFallback."""
+    sep, eff_model_id, sel_warnings = _select_separator(model_id, model_dir, separator_override)
+    warnings = list(sel_warnings)
+    fallback_record: tuple[str, str] | None = None
+    if isinstance(sep, SpectralFallbackSeparator):
+        fallback_record = ("spectral_fallback", "; ".join(sel_warnings))
+    elif eff_model_id != model_id:
+        fallback_record = (eff_model_id, "; ".join(sel_warnings))
+
+    try:
+        with gpu_stage_scope(device):
+            stems = sep.separate(audio, sr, eff_model_id, device)
+        return stems, warnings, fallback_record
+    except JobCancelledError:
+        raise
+    except Exception as primary_exc:
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+
+        if _is_roformer_model(eff_model_id):
+            htdemucs_id = _htdemucs_fallback_id_for(eff_model_id, role)
+            logger.warning(
+                "%s '%s' failed (%s); falling back to '%s'.",
+                pass_label,
+                eff_model_id,
+                primary_exc,
+                htdemucs_id,
+            )
+            try:
+                with gpu_stage_scope(device):
+                    stems = HTDemucsSeparator().separate(audio, sr, htdemucs_id, device)
+                reason = (
+                    f"{pass_label} '{eff_model_id}' failed ({primary_exc}); "
+                    f"fell back to '{htdemucs_id}'."
+                )
+                warnings.append(reason)
+                return stems, warnings, (htdemucs_id, reason)
+            except JobCancelledError:
+                raise
+            except Exception as ht_exc:
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                logger.warning(
+                    "%s fallback '%s' failed (%s); using DSP spectral fallback.",
+                    pass_label,
+                    htdemucs_id,
+                    ht_exc,
+                )
+                reason = (
+                    f"{pass_label} '{eff_model_id}' failed ({primary_exc}); "
+                    f"fallback '{htdemucs_id}' also failed ({ht_exc}); "
+                    "used lightweight HPSS/band fallback."
+                )
+                warnings.append(reason)
+                stems = SpectralFallbackSeparator().separate(audio, sr, htdemucs_id, device)
+                return stems, warnings, ("spectral_fallback", reason)
+
+        if isinstance(sep, SpectralFallbackSeparator):
+            raise
+        logger.warning(
+            "%s '%s' failed (%s); using DSP spectral fallback.",
+            pass_label,
+            eff_model_id,
+            primary_exc,
+        )
+        reason = (
+            f"{pass_label} '{eff_model_id}' failed ({primary_exc}); "
+            "used lightweight HPSS/band fallback."
+        )
+        warnings.append(reason)
+        stems = SpectralFallbackSeparator().separate(audio, sr, eff_model_id, device)
+        return stems, warnings, ("spectral_fallback", "; ".join(warnings))
+
+
 def _empty_stereo(length: int) -> np.ndarray:
     return np.zeros((length, 2), dtype=np.float32)
 
@@ -342,6 +439,7 @@ def separate_audio(
 ) -> SeparationResult:
     """Execute Stage 3 hierarchical separation and active stem gating."""
     warnings: list[str] = []
+    runtime_fallbacks: dict[str, tuple[str, str]] = {}
     target_len = stereo.shape[0]
 
     if cancel_token is not None:
@@ -392,17 +490,20 @@ def separate_audio(
         if _is_roformer_model(vocal_model_id) and resolved_plan.license_policy != "all":
             vocal_model_id = "htdemucs_ft"
 
-        sep1, eff_vocal_id, w1 = _select_separator(vocal_model_id, model_dir, separator_override)
+        pass1, w1, fb1 = _run_separation_with_fallback(
+            audio=stereo,
+            sr=sr,
+            model_id=vocal_model_id,
+            role="separation_vocal_first",
+            pass_label="Pass 1 separation",
+            device=device,
+            model_dir=model_dir,
+            separator_override=separator_override,
+            cancel_token=cancel_token,
+        )
         warnings.extend(w1)
-        try:
-            with gpu_stage_scope(device):
-                pass1 = sep1.separate(stereo, sr, eff_vocal_id, device)
-        except JobCancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Pass 1 separation '%s' failed (%s); falling back.", eff_vocal_id, exc)
-            warnings.append(f"Pass 1 separation '{eff_vocal_id}' failed; used fallback separator.")
-            pass1 = SpectralFallbackSeparator().separate(stereo, sr, eff_vocal_id, device)
+        if fb1 is not None:
+            runtime_fallbacks["separation_vocal_first"] = fb1
 
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
@@ -410,17 +511,20 @@ def separate_audio(
         pass1_vocals = pass1.get("vocals", _empty_stereo(target_len))
         instrumental = _match_length(stereo - pass1_vocals, target_len)
 
-        sep2, eff_stem_id, w2 = _select_separator(resolved_stem_id, model_dir, separator_override)
+        pass2, w2, fb2 = _run_separation_with_fallback(
+            audio=instrumental,
+            sr=sr,
+            model_id=resolved_stem_id,
+            role="separation",
+            pass_label="Pass 2 separation",
+            device=device,
+            model_dir=model_dir,
+            separator_override=separator_override,
+            cancel_token=cancel_token,
+        )
         warnings.extend(w2)
-        try:
-            with gpu_stage_scope(device):
-                pass2 = sep2.separate(instrumental, sr, eff_stem_id, device)
-        except JobCancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Pass 2 separation '%s' failed (%s); falling back.", eff_stem_id, exc)
-            warnings.append(f"Pass 2 separation '{eff_stem_id}' failed; used fallback separator.")
-            pass2 = SpectralFallbackSeparator().separate(instrumental, sr, eff_stem_id, device)
+        if fb2 is not None:
+            runtime_fallbacks["separation"] = fb2
 
         # Discard Pass 2 residual 'vocals' stem and retain Pass 1 'vocals'.
         for k, v in pass2.items():
@@ -429,17 +533,20 @@ def separate_audio(
             raw_stems[k] = _match_length(v, target_len)
         raw_stems["vocals"] = _match_length(pass1_vocals, target_len)
     else:
-        sep, eff_stem_id, w = _select_separator(resolved_stem_id, model_dir, separator_override)
+        pass_out, w, fb = _run_separation_with_fallback(
+            audio=stereo,
+            sr=sr,
+            model_id=resolved_stem_id,
+            role="separation",
+            pass_label="Separation",
+            device=device,
+            model_dir=model_dir,
+            separator_override=separator_override,
+            cancel_token=cancel_token,
+        )
         warnings.extend(w)
-        try:
-            with gpu_stage_scope(device):
-                pass_out = sep.separate(stereo, sr, eff_stem_id, device)
-        except JobCancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Separation '%s' failed (%s); falling back.", eff_stem_id, exc)
-            warnings.append(f"Separation '{eff_stem_id}' failed; used fallback separator.")
-            pass_out = SpectralFallbackSeparator().separate(stereo, sr, eff_stem_id, device)
+        if fb is not None:
+            runtime_fallbacks["separation"] = fb
 
         for k, v in pass_out.items():
             raw_stems[k] = _match_length(v, target_len)
@@ -455,15 +562,37 @@ def separate_audio(
         if cancel_token is not None:
             cancel_token.raise_if_cancelled()
         try:
-            adapter = AudioSeparatorAdapter(model_dir=model_dir)
+            adapter: AudioSeparatorAdapter | None = None
             for stem_key in config.de_reverb_stems:
-                if stem_key in raw_stems:
-                    raw_stems[stem_key] = _match_length(
-                        adapter.dereverb(raw_stems[stem_key], sr, device),
-                        target_len,
+                if stem_key not in raw_stems:
+                    continue
+                if cancel_token is not None:
+                    cancel_token.raise_if_cancelled()
+                is_active, level_db, _ = evaluate_stem_activity(
+                    raw_stems[stem_key],
+                    sr,
+                    min_rms_db=config.min_stem_rms_db,
+                    min_voiced_ratio=config.min_voiced_ratio,
+                )
+                if not is_active:
+                    logger.info(
+                        "Skipping de-reverb for inactive stem '%s' (%.1f dBFS).",
+                        stem_key,
+                        level_db,
                     )
+                    continue
+                if adapter is None:
+                    adapter = AudioSeparatorAdapter(model_dir=model_dir)
+                raw_stems[stem_key] = _match_length(
+                    adapter.dereverb(raw_stems[stem_key], sr, device),
+                    target_len,
+                )
+        except JobCancelledError:
+            raise
         except Exception as exc:
-            warnings.append(f"UVR De-Reverb skipped due to error: {exc}")
+            reason = f"UVR De-Reverb skipped due to error: {exc}"
+            warnings.append(reason)
+            runtime_fallbacks["dereverb"] = ("none", reason)
 
     # Evaluate activity for all requested tracks.
     stems_out: dict[TrackKind, StemData] = {}
@@ -489,7 +618,11 @@ def separate_audio(
             "All separated stems were below activity threshold; outputting empty Track-0 MIDI."
         )
 
-    return SeparationResult(stems=stems_out, warnings=warnings)
+    return SeparationResult(
+        stems=stems_out,
+        warnings=warnings,
+        runtime_fallbacks=runtime_fallbacks,
+    )
 
 
 def check_ffmpeg_available() -> str | None:

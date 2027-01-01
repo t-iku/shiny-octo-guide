@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
+import importlib.resources
 import importlib.util
+import json
+import os
 import shutil
 from pathlib import Path
 from typing import Annotated, Any
@@ -26,7 +31,12 @@ from music2midi.schemas.ir import LicensePolicy, TempoMode
 from music2midi.service import TranscriptionService
 from music2midi.stages.export import resolve_soundfont_path
 from music2midi.utils.audio import SUPPORTED_EXTENSIONS
-from music2midi.utils.device import get_onnx_providers, get_vram_gb, resolve_device
+from music2midi.utils.device import (
+    get_onnx_providers,
+    get_vram_gb,
+    probe_onnx_cuda_provider,
+    resolve_device,
+)
 
 app = typer.Typer(
     name="music2midi",
@@ -609,6 +619,54 @@ def cache_clean(
     console.print(f"Evicted {len(evicted)} cached job(s).")
 
 
+def _json_contains_filename(obj: Any, filename: str) -> bool:
+    if isinstance(obj, str):
+        return obj == filename
+    if isinstance(obj, dict):
+        return any(
+            _json_contains_filename(k, filename) or _json_contains_filename(v, filename)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, list):
+        return any(_json_contains_filename(item, filename) for item in obj)
+    return False
+
+
+def _check_audio_separator_model_support(
+    filename: str = "BS-Roformer-SW.ckpt",
+) -> tuple[str, bool | None]:
+    """Return (version, supports_model_or_none) without hitting the network when possible."""
+    version = "unknown"
+    try:
+        version = importlib.metadata.version("audio-separator")
+    except Exception:
+        try:
+            mod = importlib.import_module("audio_separator")
+            version = str(getattr(mod, "__version__", "unknown"))
+        except Exception:
+            pass
+
+    try:
+        models_res = importlib.resources.files("audio_separator").joinpath("models.json")
+        if models_res.is_file():
+            data = json.loads(models_res.read_text(encoding="utf-8"))
+            return version, _json_contains_filename(data, filename)
+    except Exception:
+        pass
+
+    try:
+        sep_mod = importlib.import_module("audio_separator.separator")
+        model_dir = str(get_default_model_dir())
+        try:
+            sep = sep_mod.Separator(model_file_dir=model_dir, info_only=True)
+        except TypeError:
+            sep = sep_mod.Separator(model_file_dir=model_dir)
+        supported = sep.list_supported_model_files()
+        return version, _json_contains_filename(supported, filename)
+    except Exception:
+        return version, None
+
+
 @app.command()
 def doctor(
     cache_dir: Annotated[Path | None, typer.Option("--cache-dir", help="IR cache path.")] = None,
@@ -624,13 +682,74 @@ def doctor(
     vram_txt = f"{vram:.1f} GB" if vram is not None else "N/A"
     table.add_row("Device / VRAM", "[green]OK[/green]", f"{dev} (VRAM: {vram_txt})")
 
+    torch_spec = importlib.util.find_spec("torch")
+    if torch_spec is None:
+        table.add_row("PyTorch / CUDA", "[dim]NOT INSTALLED[/dim]", "torch not installed")
+    else:
+        try:
+            torch_mod = importlib.import_module("torch")
+            torch_ver = getattr(torch_mod, "__version__", "unknown")
+            cuda_ver = getattr(getattr(torch_mod, "version", None), "cuda", None) or "CPU only"
+            cuda_avail = bool(torch_mod.cuda.is_available())
+            table.add_row(
+                "PyTorch / CUDA",
+                "[green]OK[/green]",
+                f"{torch_ver} (CUDA: {cuda_ver}, available={cuda_avail})",
+            )
+        except Exception as exc:
+            table.add_row("PyTorch / CUDA", "[yellow]WARNING[/yellow]", f"Import failed: {exc}")
+
     ort_spec = importlib.util.find_spec("onnxruntime")
-    providers = get_onnx_providers(dev) if ort_spec is not None else []
-    table.add_row(
-        "ONNX Runtime",
-        "[green]OK[/green]" if ort_spec is not None else "[yellow]MISSING[/yellow]",
-        ", ".join(providers) if providers else "onnxruntime not installed",
-    )
+    if ort_spec is None:
+        table.add_row("ONNX Runtime", "[yellow]MISSING[/yellow]", "onnxruntime not installed")
+    else:
+        try:
+            ort_mod = importlib.import_module("onnxruntime")
+            ort_ver = str(getattr(ort_mod, "__version__", "unknown"))
+        except Exception:
+            ort_ver = "unknown"
+        if dev.startswith("cuda"):
+            cuda_ok, cuda_detail = probe_onnx_cuda_provider()
+            table.add_row(
+                "ONNX Runtime",
+                "[green]OK[/green]" if cuda_ok else "[yellow]WARNING[/yellow]",
+                f"v{ort_ver} ({cuda_detail})",
+            )
+        else:
+            providers = get_onnx_providers(dev)
+            table.add_row(
+                "ONNX Runtime",
+                "[green]OK[/green]",
+                f"v{ort_ver} ({', '.join(providers)})",
+            )
+
+    sep_spec = importlib.util.find_spec("audio_separator")
+    if sep_spec is None:
+        table.add_row(
+            "audio-separator",
+            "[dim]NOT INSTALLED[/dim]",
+            "Not installed (HTDemucs fallback active)",
+        )
+    else:
+        sep_ver, supports_bs = _check_audio_separator_model_support("BS-Roformer-SW.ckpt")
+        if supports_bs is True:
+            table.add_row(
+                "audio-separator",
+                "[green]OK[/green]",
+                f"v{sep_ver} (BS-Roformer-SW.ckpt supported)",
+            )
+        elif supports_bs is False:
+            table.add_row(
+                "audio-separator",
+                "[yellow]WARNING[/yellow]",
+                f"v{sep_ver} (BS-Roformer-SW.ckpt unsupported; will fall back to htdemucs_6s)",
+            )
+        else:
+            table.add_row(
+                "audio-separator",
+                "[green]INSTALLED[/green]",
+                f"v{sep_ver} (BS-Roformer-SW.ckpt check unavailable)",
+            )
 
     tf_spec = importlib.util.find_spec("tensorflow")
     table.add_row(
@@ -660,7 +779,7 @@ def doctor(
         str(sf_path) if sf_path else "Not found",
     )
 
-    for pkg in ("torch", "demucs", "audio_separator", "beat_this", "transkun", "matplotlib"):
+    for pkg in ("demucs", "beat_this", "transkun", "matplotlib"):
         present = importlib.util.find_spec(pkg) is not None
         table.add_row(
             f"Optional: {pkg}",
@@ -672,6 +791,13 @@ def doctor(
     model_dir = get_default_model_dir()
     table.add_row("IR Cache Dir", "[green]OK[/green]", str(store.root))
     table.add_row("Model Cache Dir", "[green]OK[/green]", str(model_dir))
+    for env_key in ("MUSIC2MIDI_CACHE_DIR", "MUSIC2MIDI_MODEL_DIR", "TORCH_HOME"):
+        raw_val = os.environ.get(env_key)
+        table.add_row(
+            f"Env: {env_key}",
+            "[green]SET[/green]" if raw_val else "[dim]UNSET[/dim]",
+            raw_val or "(unset)",
+        )
     console.print(table)
 
 
