@@ -103,7 +103,10 @@ pianoroll = service.get_pianoroll_payload(result.job_id)
 ```
 
 ### Google Colab クイックスタート
-[`notebooks/colab_quickstart.ipynb`](./notebooks/colab_quickstart.ipynb) を Google Colab で開き、ランタイムを **GPU (T4 以上)** に設定して上から順に実行してください。
+用途に応じて以下の 2 種類のノートブックから選択し、Google Colab でランタイムを **GPU (T4 以上)** に設定して上から順に実行してください。
+
+- **Python API 呼び出し版**: [`notebooks/colab_quickstart_python.ipynb`](./notebooks/colab_quickstart_python.ipynb)（`TranscriptionService` / `PipelineConfig` を直接呼び出す構成）
+- **CLI コマンド実行版**: [`notebooks/colab_quickstart_cli.ipynb`](./notebooks/colab_quickstart_cli.ipynb)（`!music2midi transcribe` / `refine` 等のコマンドを実行する構成）
 
 ## 設計ドキュメント
 - **[要件定義書 (`docs/requirements.md`)](./docs/requirements.md)**

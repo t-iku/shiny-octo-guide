@@ -158,27 +158,50 @@ def test_e2e_solo_drums_and_cli_subcommands(tmp_path: Path) -> None:
 
 
 def test_colab_notebook_json_and_python_syntax() -> None:
-    nb_path = Path("notebooks/colab_quickstart.ipynb")
-    data = json.loads(nb_path.read_text(encoding="utf-8"))
-    assert data["nbformat"] >= 4
-    code_cells = [c for c in data["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) >= 5
-    install_idx: int | None = None
-    env_idx: int | None = None
-    all_src_parts: list[str] = []
-    for idx, cell in enumerate(code_cells):
-        assert cell.get("outputs", []) == [], f"cell_{idx} contains stale outputs"
-        src = "".join(cell["source"])
-        all_src_parts.append(src)
-        assert "numpy>=1.26,<2" not in src, "Obsolete numpy<2 pin should be removed"
-        if "music2midi[colab,audit]" in src and install_idx is None:
-            install_idx = idx
-        if "MUSIC2MIDI_MODEL_DIR" in src and env_idx is None:
-            env_idx = idx
-        cleaned = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith(("!", "%")))
-        ast.parse(cleaned, filename=f"cell_{idx}.py")
-    full_src = "\n".join(all_src_parts)
-    assert install_idx is not None and env_idx is not None and install_idx < env_idx
-    assert "TORCH_HOME" in full_src
-    assert "MUSIC2MIDI_MODEL_DIR" in full_src
-    assert "AUDIO_SEPARATOR_MODEL_DIR" in full_src
+    notebooks = [
+        ("notebooks/colab_quickstart_python.ipynb", "python"),
+        ("notebooks/colab_quickstart_cli.ipynb", "cli"),
+    ]
+    assert not Path("notebooks/colab_quickstart.ipynb").exists()
+
+    for rel_path, mode in notebooks:
+        nb_path = Path(rel_path)
+        assert nb_path.is_file(), f"Missing notebook: {rel_path}"
+        data = json.loads(nb_path.read_text(encoding="utf-8"))
+        assert data["nbformat"] >= 4
+
+        markdown_src = "\n".join(
+            "".join(c["source"]) for c in data["cells"] if c["cell_type"] == "markdown"
+        )
+        assert rel_path in markdown_src, f"{rel_path} should reference itself in Colab badge"
+
+        code_cells = [c for c in data["cells"] if c["cell_type"] == "code"]
+        assert len(code_cells) >= 5
+        install_idx: int | None = None
+        env_idx: int | None = None
+        all_src_parts: list[str] = []
+        for idx, cell in enumerate(code_cells):
+            assert cell.get("outputs", []) == [], f"{rel_path} cell_{idx} contains stale outputs"
+            src = "".join(cell["source"])
+            all_src_parts.append(src)
+            assert "numpy>=1.26,<2" not in src, "Obsolete numpy<2 pin should be removed"
+            if "music2midi[colab,audit]" in src and install_idx is None:
+                install_idx = idx
+            if "MUSIC2MIDI_MODEL_DIR" in src and env_idx is None:
+                env_idx = idx
+            cleaned = "\n".join(
+                ln for ln in src.splitlines() if not ln.lstrip().startswith(("!", "%"))
+            )
+            ast.parse(cleaned, filename=f"{nb_path.name}:cell_{idx}.py")
+        full_src = "\n".join(all_src_parts)
+        assert install_idx is not None and env_idx is not None and install_idx < env_idx
+        assert "TORCH_HOME" in full_src
+        assert "MUSIC2MIDI_MODEL_DIR" in full_src
+        assert "AUDIO_SEPARATOR_MODEL_DIR" in full_src
+        if mode == "python":
+            assert "TranscriptionService" in full_src
+            assert "!music2midi transcribe" not in full_src
+        else:
+            assert "!music2midi transcribe" in full_src
+            assert "!music2midi refine" in full_src
+            assert "TranscriptionService" not in full_src
