@@ -1,5 +1,6 @@
 """music2midi: High-accuracy multi-track Audio-to-MIDI conversion library."""
 
+from music2midi._version import __version__
 from music2midi.config import PipelineConfig, PostProcessConfig, TheoryConfig
 from music2midi.exceptions import (
     AudioInputError,
@@ -32,8 +33,6 @@ from music2midi.schemas import (
     TranscriptionResult,
 )
 from music2midi.service import TranscriptionService
-
-__version__ = "0.1.0"
 
 __all__ = [
     "AudioInputError",

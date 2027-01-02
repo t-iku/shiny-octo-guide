@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field
 
+from music2midi._version import __version__
 from music2midi.config import PipelineConfig, _load_yaml_resource
 from music2midi.exceptions import (
     ConfigurationError,
@@ -23,6 +24,15 @@ from music2midi.schemas.ir import LicensePolicy
 from music2midi.schemas.report import ModelLicenseAudit
 
 logger = logging.getLogger(__name__)
+
+# Increment the corresponding stage number whenever Stage 1-4 algorithms change
+# in a way that affects cached IR outputs (structure.json, stems, raw_transcription).
+STAGE_ALGO_VERSIONS: dict[str, int] = {
+    "preprocess": 1,
+    "structure": 1,
+    "separate": 1,
+    "transcribe": 1,
+}
 
 
 class ModelSpec(BaseModel):
@@ -269,7 +279,9 @@ class ModelRegistry:
         for url in spec.urls:
             try:
                 logger.info("Downloading '%s' from %s", spec.model_id, url)
-                req = urllib.request.Request(url, headers={"User-Agent": "music2midi/0.1.0"})
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": f"music2midi/{__version__}"}
+                )
                 with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
                     if getattr(resp, "status", 200) >= 400:
                         raise ModelLoadError(f"HTTP {resp.status} for {url}")
@@ -299,12 +311,15 @@ class ModelRegistry:
 
 
 def compute_upstream_hash(config: PipelineConfig, resolved_plan: ResolvedPlan) -> str:
-    """Compute SHA-256 over Stage 1-4 config and resolved model IDs/versions.
+    """Compute SHA-256 over Stage 1-4 config, code/algo versions, and resolved model versions.
 
     Excludes Stage 5 postprocessing and Stage 6 output settings so IR caches are
-    reused whenever only quantization, filtering, or export flags change.
+    reused whenever only quantization, filtering, or export flags change, while
+    automatically invalidating stale caches when package or stage algorithm versions change.
     """
     payload = {
+        "package_version": __version__,
+        "algo_versions": dict(STAGE_ALGO_VERSIONS),
         "preset": config.preset,
         "license_policy": config.license_policy,
         "preprocessing": config.preprocessing.model_dump(mode="json"),

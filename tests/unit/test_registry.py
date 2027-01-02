@@ -119,6 +119,28 @@ def test_upstream_hash_excludes_postprocess_and_output() -> None:
     assert h_a != h_c
 
 
+def test_upstream_hash_changes_on_code_or_algo_version_bump(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import music2midi.registry as reg_mod
+
+    reg = ModelRegistry.from_default()
+    cfg = PipelineConfig.from_preset("balanced")
+    plan = reg.resolve_plan(cfg)
+    h_base = compute_upstream_hash(cfg, plan)
+
+    monkeypatch.setattr(reg_mod, "__version__", "9.9.9")
+    h_pkg = compute_upstream_hash(cfg, plan)
+    assert h_pkg != h_base
+
+    monkeypatch.undo()
+    bumped_algos = dict(reg_mod.STAGE_ALGO_VERSIONS)
+    bumped_algos["structure"] = bumped_algos["structure"] + 1
+    monkeypatch.setattr(reg_mod, "STAGE_ALGO_VERSIONS", bumped_algos)
+    h_algo = compute_upstream_hash(cfg, plan)
+    assert h_algo != h_base
+
+
 def test_download_weights_mirror_and_sha256_verification(tmp_path: Path) -> None:
     payload = b"valid-model-bytes"
     digest = hashlib.sha256(payload).hexdigest()
