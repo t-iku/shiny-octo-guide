@@ -334,12 +334,33 @@ def build_tempo_and_timesig_map(
     # Compute exact beat ticks from anchor_tick forward.
     beat_ticks = [anchor_tick + i * ticks_per_beat for i in range(len(post_beats))]
 
+    def _exact_span_bpm(i_start: int, i_end: int) -> float:
+        dt_span = post_beats[i_end] - post_beats[i_start]
+        if dt_span <= 1e-4:
+            return median_bpm
+        d_ticks = beat_ticks[i_end] - beat_ticks[i_start]
+        return (float(d_ticks) / float(ppq)) * 60.0 / dt_span
+
+    def _span_max_drift_ticks(i_start: int, i_end: int, span_bpm: float) -> float:
+        if i_end <= i_start + 1:
+            return 0.0
+        t0 = post_beats[i_start]
+        tk0 = float(beat_ticks[i_start])
+        ticks_per_sec = (span_bpm / 60.0) * float(ppq)
+        max_err = 0.0
+        for j in range(i_start + 1, i_end):
+            pred_tk = tk0 + (post_beats[j] - t0) * ticks_per_sec
+            err = abs(pred_tk - float(beat_ticks[j]))
+            if err > max_err:
+                max_err = err
+        return max_err
+
     if tempo_mode == "expressive":
         for i in range(len(post_beats) - 1):
             dt = post_beats[i + 1] - post_beats[i]
             if dt <= 1e-4:
                 continue
-            seg_bpm = clamp_bpm((float(ticks_per_beat) / float(ppq)) * 60.0 / dt)
+            seg_bpm = clamp_bpm(_exact_span_bpm(i, i + 1))
             t_cur = post_beats[i]
             tk_cur = beat_ticks[i]
             if tempo_knots and abs(t_cur - tempo_knots[-1][0]) < 1e-4:
@@ -347,59 +368,97 @@ def build_tempo_and_timesig_map(
             elif tk_cur > tempo_knots[-1][1]:
                 tempo_knots.append((t_cur, tk_cur, seg_bpm))
     else:
-        # piecewise: bar-level median smoothing + change-point insertion
+        # piecewise: bar-level drift-bounded exact-tick segmentation.
+        # Merges consecutive bars into a single tempo segment only while every intermediate
+        # beat stays within max_drift_ticks (1/32 beat) of its exact grid tick AND bar-level
+        # tempo stays within tempo_change_threshold_bpm.
         bar_len = max(1, numerator if denominator <= 4 else max(1, numerator // 3))
-        bar_indices = list(range(0, len(post_beats) - 1, bar_len))
-        last_bpm: float | None = None
-        for idx in bar_indices:
-            end_idx = min(len(post_beats) - 1, idx + bar_len)
-            local_bpms: list[float] = []
-            for j in range(idx, end_idx):
-                dt = post_beats[j + 1] - post_beats[j]
-                if dt > 1e-4:
-                    local_bpms.append(clamp_bpm((float(ticks_per_beat) / float(ppq)) * 60.0 / dt))
-            if not local_bpms:
-                continue
-            bar_bpm = clamp_bpm(float(np.median(local_bpms)))
-            if last_bpm is None or abs(bar_bpm - last_bpm) >= tempo_change_threshold_bpm:
-                t_cur = post_beats[idx]
-                tk_cur = beat_ticks[idx]
-                if tempo_knots and abs(t_cur - tempo_knots[-1][0]) < 1e-4:
-                    tempo_knots[-1] = (t_cur, tk_cur, bar_bpm)
-                elif tk_cur > tempo_knots[-1][1]:
-                    tempo_knots.append((t_cur, tk_cur, bar_bpm))
-                last_bpm = bar_bpm
+        max_drift_ticks = max(1.0, float(ticks_per_beat) / 32.0)
+        n_beats = len(post_beats)
+        seg_start = 0
 
-    # Recompute exact tick positions using segment BPMs so every knot stays strictly monotonic.
+        while seg_start < n_beats - 1:
+            first_bar_end = min(n_beats - 1, seg_start + bar_len)
+            best_end = first_bar_end
+            best_raw_bpm = _exact_span_bpm(seg_start, first_bar_end)
+            best_bpm = clamp_bpm(best_raw_bpm)
+
+            if _span_max_drift_ticks(seg_start, first_bar_end, best_bpm) > max_drift_ticks:
+                # Sharp tempo change inside a single bar: step beat-by-beat within this bar.
+                best_end = seg_start + 1
+                best_bpm = clamp_bpm(_exact_span_bpm(seg_start, best_end))
+                for cand in range(seg_start + 2, first_bar_end + 1):
+                    cand_bpm = clamp_bpm(_exact_span_bpm(seg_start, cand))
+                    if _span_max_drift_ticks(seg_start, cand, cand_bpm) <= max_drift_ticks:
+                        best_end = cand
+                        best_bpm = cand_bpm
+                    else:
+                        break
+            else:
+                # Greedily extend across subsequent bars while drift and BPM delta stay bounded.
+                prev_bar_end = first_bar_end
+                while prev_bar_end < n_beats - 1:
+                    cand_end = min(n_beats - 1, prev_bar_end + bar_len)
+                    next_bar_bpm = clamp_bpm(_exact_span_bpm(prev_bar_end, cand_end))
+                    if abs(next_bar_bpm - best_bpm) >= tempo_change_threshold_bpm:
+                        break
+                    cand_bpm = clamp_bpm(_exact_span_bpm(seg_start, cand_end))
+                    if _span_max_drift_ticks(seg_start, cand_end, cand_bpm) > max_drift_ticks:
+                        break
+                    best_end = cand_end
+                    best_bpm = cand_bpm
+                    prev_bar_end = cand_end
+
+            t_cur = post_beats[seg_start]
+            tk_cur = beat_ticks[seg_start]
+            if tempo_knots and abs(t_cur - tempo_knots[-1][0]) < 1e-4:
+                tempo_knots[-1] = (t_cur, tk_cur, best_bpm)
+            elif tk_cur > tempo_knots[-1][1]:
+                tempo_knots.append((t_cur, tk_cur, best_bpm))
+            seg_start = best_end
+
+    # Assemble strictly monotonic TempoSegments while preserving exact knot ticks.
+    # For every span (prev -> cur), verify that prev_bpm maps prev_time -> t_k to tk_k
+    # without cumulative drift; only adjust tick if BPM had to be clamped to [30, 300].
     segments: list[TempoSegment] = []
     running_tick = 0
     prev_time = 0.0
-    prev_bpm = tempo_knots[0][2]
+    prev_bpm = clamp_bpm(tempo_knots[0][2])
     for i, (t_k, tk_k, bpm_k) in enumerate(tempo_knots):
+        clamped_bpm_k = clamp_bpm(bpm_k)
         if i == 0:
-            segments.append(TempoSegment(time_sec=0.0, tick=0, bpm=clamp_bpm(bpm_k)))
+            segments.append(TempoSegment(time_sec=0.0, tick=0, bpm=clamped_bpm_k))
             prev_time = 0.0
             running_tick = 0
-            prev_bpm = clamp_bpm(bpm_k)
+            prev_bpm = clamped_bpm_k
             continue
         if t_k <= prev_time:
             continue
         dt = t_k - prev_time
-        # Preserve exact anchor tick when transitioning out of Auftakt lead-in.
-        if abs(t_k - anchor_time) < 1e-4 and tk_k > running_tick:
-            exact_lead = clamp_bpm((float(tk_k - running_tick) / float(ppq)) * 60.0 / dt)
-            segments[-1] = TempoSegment(
-                time_sec=segments[-1].time_sec,
-                tick=segments[-1].tick,
-                bpm=exact_lead,
-            )
-            running_tick = tk_k
+        if tk_k > running_tick:
+            raw_span_bpm = (float(tk_k - running_tick) / float(ppq)) * 60.0 / dt
+            exact_span_bpm = clamp_bpm(raw_span_bpm)
+            if abs(exact_span_bpm - raw_span_bpm) <= 1e-6:
+                segments[-1] = TempoSegment(
+                    time_sec=segments[-1].time_sec,
+                    tick=segments[-1].tick,
+                    bpm=exact_span_bpm,
+                )
+                running_tick = tk_k
+            else:
+                delta_ticks = max(1, int(round(dt * (exact_span_bpm / 60.0) * float(ppq))))
+                segments[-1] = TempoSegment(
+                    time_sec=segments[-1].time_sec,
+                    tick=segments[-1].tick,
+                    bpm=exact_span_bpm,
+                )
+                running_tick += delta_ticks
         else:
             delta_ticks = max(1, int(round(dt * (prev_bpm / 60.0) * float(ppq))))
             running_tick += delta_ticks
-        segments.append(TempoSegment(time_sec=t_k, tick=running_tick, bpm=clamp_bpm(bpm_k)))
+        segments.append(TempoSegment(time_sec=t_k, tick=running_tick, bpm=clamped_bpm_k))
         prev_time = t_k
-        prev_bpm = clamp_bpm(bpm_k)
+        prev_bpm = clamped_bpm_k
 
     # Align TimeSignatureEvent ticks with final tempo segments.
     mapper = TempoTickMapper(segments, ppq=ppq)

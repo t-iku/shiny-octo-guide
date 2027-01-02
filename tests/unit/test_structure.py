@@ -175,3 +175,42 @@ def test_time_signature_triplet_ratio_6_8() -> None:
                 y[idx : idx + 300] += pulse * (1.0 if sub == 0.0 else 0.7)
     num, den = estimate_time_signature(y, sr, beats, downbeats)
     assert (num, den) == (6, 8)
+
+
+def test_piecewise_tempo_map_has_bounded_beat_drift() -> None:
+    """Regression test for P0-1: piecewise mode must keep all 400 beats within < 1/16 beat."""
+    ppq = 480
+    rng = np.random.default_rng(42)
+
+    # Case 1: Constant 120 BPM with +/- 8ms human timing jitter over 400 beats
+    jitter_ibis = 0.5 + rng.normal(0.0, 0.008, size=399)
+    beats_jitter = np.concatenate([[0.0], np.cumsum(jitter_ibis)]).tolist()
+    downbeats_jitter = beats_jitter[::4]
+
+    # Case 2: Gradual drift 120.0 -> 121.2 BPM (below 1.5 BPM threshold) over 400 beats
+    ramp_bpms = np.linspace(120.0, 121.2, 399)
+    beats_ramp = np.concatenate([[0.0], np.cumsum(60.0 / ramp_bpms)]).tolist()
+    downbeats_ramp = beats_ramp[::4]
+
+    for beats, downbeats in ((beats_jitter, downbeats_jitter), (beats_ramp, downbeats_ramp)):
+        for mode in ("piecewise", "expressive"):
+            tempo_map, _ = build_tempo_and_timesig_map(
+                beats_sec=beats,
+                downbeats_sec=downbeats,
+                numerator=4,
+                denominator=4,
+                tempo_mode=mode,  # type: ignore[arg-type]
+                ppq=ppq,
+            )
+            mapper = TempoTickMapper(tempo_map, ppq=ppq)
+            errors_beats = [
+                abs(mapper.sec_to_tick(t) - i * ppq) / float(ppq) for i, t in enumerate(beats)
+            ]
+            assert max(errors_beats) < 1.0 / 16.0, (
+                f"mode={mode} max beat drift {max(errors_beats):.4f} >= 1/16 beat"
+            )
+            # Round-trip tick_to_sec consistency with sec_to_tick
+            for t in beats[::25]:
+                tk = mapper.sec_to_tick(t)
+                assert abs(mapper.tick_to_sec(tk) - t) < 0.005
+

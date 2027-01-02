@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # in a way that affects cached IR outputs (structure.json, stems, raw_transcription).
 STAGE_ALGO_VERSIONS: dict[str, int] = {
     "preprocess": 1,
-    "structure": 1,
+    "structure": 2,
     "separate": 1,
     "transcribe": 1,
 }
