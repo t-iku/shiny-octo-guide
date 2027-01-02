@@ -31,7 +31,7 @@ STAGE_ALGO_VERSIONS: dict[str, int] = {
     "preprocess": 1,
     "structure": 2,
     "separate": 1,
-    "transcribe": 1,
+    "transcribe": 2,
 }
 
 

@@ -120,3 +120,40 @@ def test_toms_and_crash_classification() -> None:
     assert GM_MID_TOM in pitches
     assert GM_HIGH_TOM in pitches
     assert GM_CRASH in pitches
+
+
+def test_drum_full_track_processing_preserves_global_dynamics() -> None:
+    """Regression test for P0-2: drum transcribers process full tracks without chunk drift."""
+    sr = 22050
+    buf = np.zeros(int(12.0 * sr), dtype=np.float32)
+
+    # First half (0..6s): loud kicks (amp=0.95)
+    for t_sec in (1.0, 2.0, 3.0, 4.0):
+        _add_at(buf, _synth_kick(sr, amp=0.95), t_sec, sr)
+
+    # Second half (6..12s): soft kicks (amp=0.28)
+    for t_sec in (7.0, 8.0, 9.0, 10.0):
+        _add_at(buf, _synth_kick(sr, amp=0.28), t_sec, sr)
+
+    for transcriber in (SpectralDrumTranscriber(), SimpleThreeBandDrumTranscriber()):
+        # Pass a short window_sec=5.0 that would split the two halves if chunking were active.
+        out = transcriber.transcribe(
+            buf,
+            sr=sr,
+            track_name="drums",
+            window_sec=5.0,
+            overlap_sec=1.0,
+        )
+        full_out = transcriber.transcribe_chunk(buf, sr=sr, track_name="drums")
+        assert [(n.pitch, n.onset_sec, n.velocity) for n in out.notes] == [
+            (n.pitch, n.onset_sec, n.velocity) for n in full_out.notes
+        ]
+
+        kicks = [n for n in out.notes if n.pitch == GM_KICK]
+        loud_vels = [n.velocity for n in kicks if n.onset_sec < 5.5]
+        soft_vels = [n.velocity for n in kicks if n.onset_sec > 6.5]
+        assert len(loud_vels) == 4
+        assert len(soft_vels) == 4
+        # Global p10/p95 mapping keeps soft hits strictly quieter than loud hits.
+        assert max(soft_vels) < min(loud_vels) - 10
+

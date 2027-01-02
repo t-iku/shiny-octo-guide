@@ -133,6 +133,7 @@ class BaseTranscriber(ABC):
     """Common interface for all Stage 4 instrument transcribers."""
 
     model_id: str = "base"
+    requires_external_chunking: bool = True
 
     @abstractmethod
     def transcribe_chunk(
@@ -143,6 +144,24 @@ class BaseTranscriber(ABC):
         device: str = "cpu",
     ) -> TranscriptionOutput:
         """Transcribe a single audio chunk (N, 2) or (N,) float32."""
+
+    def transcribe_full(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        track_name: TrackKind,
+        device: str = "cpu",
+        cancel_token: CancellationToken | None = None,
+        on_chunk_progress: Callable[[float], None] | None = None,
+    ) -> TranscriptionOutput:
+        """Transcribe a full track without external chunk stitching.
+
+        Subclasses that process full tracks natively can override this to report
+        fine-grained progress and check cancellation internally.
+        """
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
+        return self.transcribe_chunk(audio, sr, track_name, device=device)
 
     def close(self) -> None:
         """Release any cached inference sessions."""
@@ -165,8 +184,20 @@ class BaseTranscriber(ABC):
             cancel_token.raise_if_cancelled()
 
         try:
-            if duration_sec <= window_sec or overlap_sec <= 0.0 or window_sec <= overlap_sec:
-                out = self.transcribe_chunk(audio, sr, track_name, device=device)
+            if (
+                not self.requires_external_chunking
+                or duration_sec <= window_sec
+                or overlap_sec <= 0.0
+                or window_sec <= overlap_sec
+            ):
+                out = self.transcribe_full(
+                    audio,
+                    sr,
+                    track_name,
+                    device=device,
+                    cancel_token=cancel_token,
+                    on_chunk_progress=on_chunk_progress,
+                )
                 if on_chunk_progress is not None:
                     on_chunk_progress(1.0)
                 return out

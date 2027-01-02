@@ -183,6 +183,7 @@ class SpectralDrumTranscriber(BaseTranscriber):
     """Multi-hot 3-band independent drum onset detector and spectral/decay classifier."""
 
     model_id: str = "spectral_drum"
+    requires_external_chunking: bool = False
 
     def transcribe_chunk(
         self,
@@ -363,6 +364,7 @@ class SimpleThreeBandDrumTranscriber(BaseTranscriber):
     """Lightweight 3-band Kick/Snare/Closed-HH fallback drum transcriber (MIT)."""
 
     model_id: str = "simple_drum_3band"
+    requires_external_chunking: bool = False
 
     def transcribe_chunk(
         self,
