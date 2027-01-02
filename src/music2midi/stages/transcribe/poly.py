@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 
+from music2midi.schemas.events import CancellationToken
 from music2midi.schemas.ir import TrackKind
 from music2midi.stages.transcribe._basic_pitch_onnx import BasicPitchOnnxRunner
 from music2midi.stages.transcribe.base import BaseTranscriber, TranscriptionOutput
@@ -16,6 +18,7 @@ class BasicPitchPolyTranscriber(BaseTranscriber):
     """Polyphonic Basic Pitch ONNX adapter (TensorFlow-free)."""
 
     model_id: str = "basic_pitch"
+    requires_external_chunking: bool = False
 
     def __init__(
         self,
@@ -54,12 +57,14 @@ class BasicPitchPolyTranscriber(BaseTranscriber):
             self._owned_runner = None
             self._owned_runner_device = None
 
-    def transcribe_chunk(
+    def transcribe_full(
         self,
         audio: np.ndarray,
         sr: int,
         track_name: TrackKind,
         device: str = "cpu",
+        cancel_token: CancellationToken | None = None,
+        on_chunk_progress: Callable[[float], None] | None = None,
     ) -> TranscriptionOutput:
         runner = self._get_runner(device)
         pitch_range = self.pitch_range or TRACK_MIDI_SPECS[track_name].pitch_range
@@ -73,5 +78,16 @@ class BasicPitchPolyTranscriber(BaseTranscriber):
             pitch_range=pitch_range,
             include_pitch_bends=self.include_pitch_bends,
             source_model=self.model_id,
+            cancel_token=cancel_token,
+            on_progress=on_chunk_progress,
         )
         return TranscriptionOutput(notes=notes, source_model=self.model_id)
+
+    def transcribe_chunk(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        track_name: TrackKind,
+        device: str = "cpu",
+    ) -> TranscriptionOutput:
+        return self.transcribe_full(audio, sr, track_name, device=device)

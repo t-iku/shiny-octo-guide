@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import librosa
 import numpy as np
 
+from music2midi.schemas.events import CancellationToken
 from music2midi.schemas.ir import NoteEvent, PitchBendPoint, TrackKind
 from music2midi.stages.transcribe._basic_pitch_onnx import BasicPitchOnnxRunner
 from music2midi.stages.transcribe.base import BaseTranscriber, TranscriptionOutput
@@ -174,6 +176,7 @@ class VocalTranscriber(BaseTranscriber):
     """Commercial-safe vocal transcriber combining Basic Pitch ONNX with pyin F0 pitch bends."""
 
     model_id: str = "basic_pitch_vocal"
+    requires_external_chunking: bool = False
 
     def __init__(
         self,
@@ -204,16 +207,22 @@ class VocalTranscriber(BaseTranscriber):
             self._owned_runner = None
             self._owned_runner_device = None
 
-    def transcribe_chunk(
+    def transcribe_full(
         self,
         audio: np.ndarray,
         sr: int,
         track_name: TrackKind,
         device: str = "cpu",
+        cancel_token: CancellationToken | None = None,
+        on_chunk_progress: Callable[[float], None] | None = None,
     ) -> TranscriptionOutput:
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
         warnings: list[str] = []
         notes: list[NoteEvent] = []
+
+        def _bp_progress(p: float) -> None:
+            if on_chunk_progress is not None:
+                on_chunk_progress(0.6 * p)
 
         runner = self._get_runner(device)
         try:
@@ -227,9 +236,16 @@ class VocalTranscriber(BaseTranscriber):
                 pitch_range=(VOCAL_MIN_MIDI, VOCAL_MAX_MIDI),
                 include_pitch_bends=False,
                 source_model=self.model_id,
+                cancel_token=cancel_token,
+                on_progress=_bp_progress if on_chunk_progress is not None else None,
             )
         except Exception as exc:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancel_token.raise_if_cancelled()
             warnings.append(f"Basic Pitch vocal pass failed ({exc}); using pyin note segmentation.")
+
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
 
         times_sec, f0_hz, voiced_prob = extract_pyin_f0(mono, sr, hop_ms=10.0)
         if not notes and times_sec.size > 0:
@@ -251,3 +267,12 @@ class VocalTranscriber(BaseTranscriber):
             vocal_f0=vocal_f0,
             warnings=warnings,
         )
+
+    def transcribe_chunk(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        track_name: TrackKind,
+        device: str = "cpu",
+    ) -> TranscriptionOutput:
+        return self.transcribe_full(audio, sr, track_name, device=device)

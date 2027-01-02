@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import librosa
 import numpy as np
 
+from music2midi.schemas.events import CancellationToken
 from music2midi.schemas.ir import NoteEvent, TrackKind
 from music2midi.stages.transcribe._basic_pitch_onnx import BasicPitchOnnxRunner
 from music2midi.stages.transcribe.base import BaseTranscriber, TranscriptionOutput
@@ -105,6 +107,7 @@ class BassTranscriber(BaseTranscriber):
     """Band-limited bass transcriber with CQT octave correction and monophonization."""
 
     model_id: str = "basic_pitch_bass"
+    requires_external_chunking: bool = False
 
     def __init__(
         self,
@@ -135,12 +138,14 @@ class BassTranscriber(BaseTranscriber):
             self._owned_runner = None
             self._owned_runner_device = None
 
-    def transcribe_chunk(
+    def transcribe_full(
         self,
         audio: np.ndarray,
         sr: int,
         track_name: TrackKind,
         device: str = "cpu",
+        cancel_token: CancellationToken | None = None,
+        on_chunk_progress: Callable[[float], None] | None = None,
     ) -> TranscriptionOutput:
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
         filtered = bandpass_filter(mono, sr, low_hz=30.0, high_hz=600.0, order=4)
@@ -155,7 +160,11 @@ class BassTranscriber(BaseTranscriber):
             pitch_range=(BASS_MIN_MIDI, BASS_MAX_MIDI),
             include_pitch_bends=True,
             source_model=self.model_id,
+            cancel_token=cancel_token,
+            on_progress=on_chunk_progress,
         )
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
 
         octave_fixed = correct_bass_octaves(
             raw_notes,
@@ -165,3 +174,12 @@ class BassTranscriber(BaseTranscriber):
         )
         mono_notes = monophonize_notes(octave_fixed)
         return TranscriptionOutput(notes=mono_notes, source_model=self.model_id)
+
+    def transcribe_chunk(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        track_name: TrackKind,
+        device: str = "cpu",
+    ) -> TranscriptionOutput:
+        return self.transcribe_full(audio, sr, track_name, device=device)

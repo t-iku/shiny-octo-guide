@@ -278,7 +278,9 @@ def test_basic_pitch_runner_reused_across_chunks_and_closed_once() -> None:
             )
 
         assert counts["init"] == 1, f"{track}: expected 1 runner init, got {counts}"
-        assert counts["transcribe"] == 3, f"{track}: expected 3 chunk calls, got {counts}"
+        assert counts["transcribe"] == 1, (
+            f"{track}: expected 1 full-track call (no external chunking), got {counts}"
+        )
         assert counts["close"] == 1, f"{track}: expected 1 runner close, got {counts}"
 
 
@@ -550,4 +552,76 @@ def test_transkun_caches_model_and_skips_external_chunking(tmp_path: Path) -> No
         assert len(load_calls) == 2
         tr.close()
         assert tr._model is None
+
+
+def test_basic_pitch_transcribers_decode_full_track_without_chunk_seams() -> None:
+    """Regression test for P0-4: Basic Pitch transcribers run full-track activations once."""
+    import pytest
+
+    from music2midi.exceptions import JobCancelledError
+    from music2midi.schemas.events import CancellationToken
+
+    sr = 22050
+    long_audio = np.zeros(sr * 12, dtype=np.float32)
+    call_lengths: list[int] = []
+
+    class _FullTrackStubRunner(BasicPitchOnnxRunner):
+        def predict_activations(
+            self,
+            mono_22k: np.ndarray,
+            cancel_token: CancellationToken | None = None,
+            on_progress: object = None,
+        ) -> dict[str, np.ndarray]:
+            call_lengths.append(mono_22k.shape[0])
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
+            if callable(on_progress):
+                on_progress(0.5)
+                on_progress(1.0)
+            n_f = int(round((mono_22k.shape[0] / sr) * 86))
+            note_o = np.zeros((n_f, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+            onset_o = np.zeros((n_f, ANNOTATIONS_N_SEMITONES), dtype=np.float32)
+            contour_o = np.zeros((n_f, N_FREQ_BINS_CONTOURS), dtype=np.float32)
+            # One sustained A4 note spanning across t=3s..7s (would cross a 5s chunk seam!)
+            note_o[260:600, 48] = 0.85
+            onset_o[260, 48] = 0.90
+            contour_o[260:600, 144] = 0.90
+            return {"note": note_o, "onset": onset_o, "contour": contour_o}
+
+    stub = _FullTrackStubRunner()
+    progress_vals: list[float] = []
+    poly = BasicPitchPolyTranscriber(runner=stub)
+    out = poly.transcribe(
+        long_audio,
+        sr=sr,
+        track_name="guitar",
+        window_sec=5.0,
+        overlap_sec=1.0,
+        on_chunk_progress=progress_vals.append,
+    )
+    assert call_lengths == [sr * 12]
+    assert len(out.notes) == 1
+    assert out.notes[0].pitch == 69
+    assert out.notes[0].offset_sec - out.notes[0].onset_sec > 3.5
+    assert 0.5 in progress_vals and progress_vals[-1] == 1.0
+
+    # Bass and Vocal also bypass external chunking
+    call_lengths.clear()
+    BassTranscriber(runner=stub).transcribe(
+        long_audio, sr=sr, track_name="bass", window_sec=5.0, overlap_sec=1.0
+    )
+    assert call_lengths == [sr * 12]
+
+    call_lengths.clear()
+    VocalTranscriber(runner=stub, include_pitch_bends=False).transcribe(
+        long_audio, sr=sr, track_name="vocals", window_sec=5.0, overlap_sec=1.0
+    )
+    assert call_lengths == [sr * 12]
+
+    # Cancellation propagates immediately
+    tok = CancellationToken()
+    tok.cancel()
+    with pytest.raises(JobCancelledError):
+        poly.transcribe(long_audio, sr=sr, track_name="guitar", cancel_token=tok)
+
 

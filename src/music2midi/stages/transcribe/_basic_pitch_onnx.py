@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from scipy import signal
 
 from music2midi.exceptions import ModelLoadError
 from music2midi.registry import ModelRegistry, get_default_model_dir
+from music2midi.schemas.events import CancellationToken
 from music2midi.schemas.ir import NoteEvent, PitchBendPoint, TrackKind
 from music2midi.utils.audio import resample_audio
 from music2midi.utils.device import (
@@ -305,8 +307,15 @@ class BasicPitchOnnxRunner:
     def close(self) -> None:
         self._session = None
 
-    def predict_activations(self, mono_22k: np.ndarray) -> dict[str, np.ndarray]:
+    def predict_activations(
+        self,
+        mono_22k: np.ndarray,
+        cancel_token: CancellationToken | None = None,
+        on_progress: Callable[[float], None] | None = None,
+    ) -> dict[str, np.ndarray]:
         """Run windowed ONNX inference returning {'note', 'onset', 'contour'} matrices."""
+        if cancel_token is not None:
+            cancel_token.raise_if_cancelled()
         session = self._get_session()
         original_len = mono_22k.shape[0]
         if original_len == 0:
@@ -338,8 +347,12 @@ class BasicPitchOnnxRunner:
         note_chunks: list[np.ndarray] = []
         onset_chunks: list[np.ndarray] = []
         contour_chunks: list[np.ndarray] = []
+        starts = range(0, padded.shape[0], hop_size)
+        total_windows = max(1, len(starts))
 
-        for i in range(0, padded.shape[0], hop_size):
+        for wi, i in enumerate(starts):
+            if cancel_token is not None:
+                cancel_token.raise_if_cancelled()
             win = padded[i : i + AUDIO_N_SAMPLES]
             if win.shape[0] < AUDIO_N_SAMPLES:
                 win = np.pad(win, (0, AUDIO_N_SAMPLES - win.shape[0]))
@@ -348,6 +361,8 @@ class BasicPitchOnnxRunner:
             note_chunks.append(np.asarray(note_o, dtype=np.float32))
             onset_chunks.append(np.asarray(onset_o, dtype=np.float32))
             contour_chunks.append(np.asarray(contour_o, dtype=np.float32))
+            if on_progress is not None:
+                on_progress(float(wi + 1) / float(total_windows))
 
         return {
             "note": _unwrap_output(
@@ -372,13 +387,20 @@ class BasicPitchOnnxRunner:
         pitch_range: tuple[int, int] | None = None,
         include_pitch_bends: bool = True,
         source_model: str = "basic_pitch",
+        cancel_token: CancellationToken | None = None,
+        on_progress: Callable[[float], None] | None = None,
     ) -> list[NoteEvent]:
         """Convert audio array directly into NoteEvent objects."""
         mono = audio.mean(axis=1) if audio.ndim == 2 else audio
         if mono.size == 0:
             return []
         mono_22k = resample_audio(mono, sr, AUDIO_SAMPLE_RATE) if sr != AUDIO_SAMPLE_RATE else mono
-        acts = self.predict_activations(mono_22k)
+        if cancel_token is not None or on_progress is not None:
+            acts = self.predict_activations(
+                mono_22k, cancel_token=cancel_token, on_progress=on_progress
+            )
+        else:
+            acts = self.predict_activations(mono_22k)
         spec = TRACK_MIDI_SPECS[track_name]
         lo_p, hi_p = pitch_range if pitch_range is not None else spec.pitch_range
         min_frames = max(1, int(round((min_note_len_ms / 1000.0) * ANNOTATIONS_FPS)))
