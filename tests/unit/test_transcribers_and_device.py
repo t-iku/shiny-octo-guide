@@ -442,3 +442,112 @@ def test_cli_doctor_reports_pytorch_onnx_audio_separator_and_env(
         res_ok = runner.invoke(app, ["doctor", "--cache-dir", str(tmp_path / "cache")])
     assert res_ok.exit_code == 0, res_ok.output
     assert "v0.49.2" in res_ok.output and "supported" in res_ok.output
+
+
+def test_transkun_caches_model_and_skips_external_chunking(tmp_path: Path) -> None:
+    """Regression test for P0-3: Transkun loads checkpoint once and processes full track."""
+    from contextlib import contextmanager
+
+    load_calls: list[str] = []
+    transcribe_lengths: list[int] = []
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = arr
+
+        def to(self, device: str) -> _FakeTensor:
+            return self
+
+    class _FakeModel:
+        fs = 22050
+
+        def __init__(self, conf: object) -> None:
+            self.conf = conf
+
+        def to(self, device: str) -> _FakeModel:
+            return self
+
+        def load_state_dict(self, state: object, strict: bool = False) -> None:
+            return None
+
+        def eval(self) -> None:
+            return None
+
+        def transcribe(self, x: _FakeTensor, discardSecondHalf: bool = False) -> list[object]:
+            transcribe_lengths.append(x.arr.shape[0])
+            return [SimpleNamespace(pitch=60, start=0.2, end=0.8, velocity=90)]
+
+    @contextmanager
+    def _fake_inference_mode():  # type: ignore[no-untyped-def]
+        yield
+
+    def _fake_torch_load(path: str, map_location: str = "cpu") -> dict[str, object]:
+        load_calls.append(path)
+        return {"best_state_dict": {}}
+
+    fake_torch = SimpleNamespace(
+        load=_fake_torch_load,
+        from_numpy=lambda arr: _FakeTensor(arr),
+        inference_mode=_fake_inference_mode,
+    )
+    fake_moduleconf = SimpleNamespace(
+        parseFromFile=lambda path: {
+            "Model": SimpleNamespace(module=SimpleNamespace(TransKun=_FakeModel), config={})
+        }
+    )
+
+    class _FakeTraversable:
+        def __init__(self, p: Path) -> None:
+            self._p = p
+
+        def joinpath(self, rel: str) -> _FakeTraversable:
+            return _FakeTraversable(self._p / rel)
+
+    @contextmanager
+    def _fake_as_file(trav: _FakeTraversable):  # type: ignore[no-untyped-def]
+        yield trav._p
+
+    import importlib as real_importlib
+
+    import music2midi.stages.transcribe.piano as piano_mod
+
+    real_import = real_importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name == "torch":
+            return fake_torch
+        if name == "moduleconf":
+            return fake_moduleconf
+        return real_import(name, package)
+
+    sr = 22050
+    long_audio = np.zeros((sr * 12, 2), dtype=np.float32)
+
+    with (
+        patch.object(piano_mod.importlib, "import_module", side_effect=_fake_import),
+        patch.object(
+            piano_mod.pkg_resources,
+            "files",
+            return_value=_FakeTraversable(tmp_path),
+        ),
+        patch.object(
+            piano_mod.pkg_resources,
+            "as_file",
+            side_effect=_fake_as_file,
+        ),
+    ):
+        tr = TranskunPianoTranscriber()
+        # 1) Full-track transcribe() skips external chunking (window_sec=5 < 12s audio).
+        out = tr.transcribe(long_audio, sr=sr, track_name="piano", window_sec=5.0, overlap_sec=1.0)
+        assert len(out.notes) == 1
+        assert len(load_calls) == 1
+        assert transcribe_lengths == [sr * 12]
+        assert tr._model is None  # Released by close() in transcribe() finally block.
+
+        # 2) Repeated transcribe_chunk() calls reuse the cached model until close().
+        tr.transcribe_chunk(long_audio[:sr], sr=sr, track_name="piano")
+        tr.transcribe_chunk(long_audio[:sr], sr=sr, track_name="piano")
+        assert len(load_calls) == 2
+        tr.close()
+        assert tr._model is None
+

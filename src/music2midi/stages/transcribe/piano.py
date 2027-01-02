@@ -63,14 +63,17 @@ class TranskunPianoTranscriber(BaseTranscriber):
     """Transkun v2 piano adapter extracting notes, velocities, and CC64 sustain pedal."""
 
     model_id: str = "transkun_v2"
+    requires_external_chunking: bool = False
 
-    def transcribe_chunk(
-        self,
-        audio: np.ndarray,
-        sr: int,
-        track_name: TrackKind,
-        device: str = "cpu",
-    ) -> TranscriptionOutput:
+    def __init__(self) -> None:
+        self._model: Any = None
+        self._model_device: str | None = None
+
+    def _get_model(self, device: str) -> Any:
+        if self._model is not None and self._model_device == device:
+            return self._model
+        self.close()
+
         torch = importlib.import_module("torch")
         moduleconf = importlib.import_module("moduleconf")
 
@@ -91,16 +94,34 @@ class TranskunPianoTranscriber(BaseTranscriber):
             model.load_state_dict(state, strict=False)
             model.eval()
 
-            model_sr = int(getattr(model, "fs", 44100))
-            stereo = np.stack([audio, audio], axis=1) if audio.ndim == 1 else audio
-            if stereo.shape[1] == 1:
-                stereo = np.repeat(stereo, 2, axis=1)
-            audio_in = resample_audio(stereo, sr, model_sr) if sr != model_sr else stereo
-            x = torch.from_numpy(np.asarray(audio_in, dtype=np.float32)).to(device)
+        self._model = model
+        self._model_device = device
+        return self._model
 
-            with torch.inference_mode():
-                raw_events = model.transcribe(x, discardSecondHalf=False)
+    def close(self) -> None:
+        self._model = None
+        self._model_device = None
+
+    def transcribe_chunk(
+        self,
+        audio: np.ndarray,
+        sr: int,
+        track_name: TrackKind,
+        device: str = "cpu",
+    ) -> TranscriptionOutput:
+        torch = importlib.import_module("torch")
+        model = self._get_model(device)
+
+        model_sr = int(getattr(model, "fs", 44100))
+        stereo = np.stack([audio, audio], axis=1) if audio.ndim == 1 else audio
+        if stereo.shape[1] == 1:
+            stereo = np.repeat(stereo, 2, axis=1)
+        audio_in = resample_audio(stereo, sr, model_sr) if sr != model_sr else stereo
+        x = torch.from_numpy(np.asarray(audio_in, dtype=np.float32)).to(device)
+
+        with torch.inference_mode():
+            raw_events = model.transcribe(x, discardSecondHalf=False)
 
         notes, controls = convert_transkun_events(list(raw_events), source_model=self.model_id)
-        del model, x
+        del x
         return TranscriptionOutput(notes=notes, controls=controls, source_model=self.model_id)
